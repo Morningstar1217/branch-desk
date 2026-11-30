@@ -77,7 +77,7 @@ function fixture() {
     assert(html.includes('<details v-if="error" class="workspace-details"><summary>最近错误详情</summary><pre class="status-output">{{ error }}</pre></details>'));
     assert(!/autofocus|tabindex|v-if/.test(messageTag));
     assert(!/v-if="notice"|v-if="targetReady"/.test(html + read('schedule.js')));
-    assert(read('schedule.js').includes('v-if="error"'));
+    assert(!read('schedule.js').includes('v-if="error"'), 'Schedule errors also use the shared message host');
     const compileErrors = [];
     f.vue.compile(html.slice(html.indexOf('<div id="app"'), html.indexOf('<noscript>')),
       { decodeEntities: text => text, onError: error => compileErrors.push(error.message) });
@@ -115,17 +115,22 @@ function fixture() {
     await f.schedule.saveLink(true); await f.vue.nextTick();
     assert.match(f.app.message.value, /已解除本机任务关联/);
     f.app.clearMessage(); f.failBind = true;
-    await f.schedule.saveLink(true);
-    assert.match(f.schedule.error.value, /关联保存失败/); assert.equal(f.app.message.value, '');
+    await f.schedule.saveLink(true); await f.vue.nextTick();
+    assert.match(f.app.message.value, /关联保存失败/);
+    assert.equal(f.app.messageType.value, 'error'); assert.equal(f.element.open, true);
+    f.fire([...f.timers.keys()][0]);
+    assert.equal(f.app.message.value, ''); assert.equal(f.element.open, false);
     f.failBind = false;
     f.schedule.editor.value = { work_item_id: '1', node_id: 'front', user: { key: 'me' }, before: {} };
     f.schedule.plan.value = { plan: 'save' }; f.failSave = true;
-    await f.schedule.save();
-    assert.match(f.schedule.error.value, /保存结果未确认/); assert.equal(f.app.message.value, '');
+    await f.schedule.save(); await f.vue.nextTick();
+    assert.match(f.app.message.value, /保存结果未确认/);
+    assert.equal(f.app.messageType.value, 'error');
     assert(f.schedule.editor.value);
     f.failSave = false; f.failList = true; f.schedule.plan.value = { plan: 'save-again' };
     await f.schedule.save(); await f.vue.nextTick();
-    assert.match(f.app.message.value, /已保存/); assert.match(f.schedule.error.value, /列表刷新失败/);
+    assert.match(f.app.message.value, /保存已回读核验，但列表刷新失败/);
+    assert.equal(f.app.messageType.value, 'error');
     assert.equal(f.schedule.editor.value, null);
 
     await f.batch.open('all-in');

@@ -33,7 +33,7 @@ def failure_detail(message):
         (('范围外', '保护检查', '非冲突', 'head 变化'), '冲突处理后的分支或文件范围检查未通过；请检查现场，未自动回退。'),
         (('authentication', 'permission denied', 'could not resolve', 'unable to access', '连接'), '远端连接或认证失败，推送结果未确认；请核对网络、权限和远端状态。'),
         (('rejected', 'non-fast-forward', '远端包含'), '远端拒绝推送或包含未整合提交；请重新核对远端，不要强制推送。'),
-        (('master', '分离 head'), '目标为受保护分支或分离 HEAD，操作已阻止；请选择有效需求分支。'),
+        (('分离 head',), '目标为分离 HEAD，操作已阻止；请选择有效分支。'),
     ):
         if any(word in text for word in words):
             return detail

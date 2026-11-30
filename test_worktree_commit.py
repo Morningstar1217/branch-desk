@@ -309,14 +309,14 @@ class WorktreeCommitChecks(unittest.TestCase):
 
     def test_master_can_commit_locally_while_detached_head_is_blocked(self):
         self.f.cmd('checkout', '-b', 'master')
+        self.f.local_origin()
         self.write('common.txt', 'local master change\n')
         plan = self.stage(['common.txt'], 'fix: local master change')
         result = self.repo.commit_merge(plan['plan'])
         self.assertEqual(result['state']['branch'], 'master')
         self.assertEqual(self.f.cmd('rev-list', '--parents', '-n', '1', 'HEAD').split()[1:], [self.f.base])
         self.assertEqual(self.f.cmd('show', 'HEAD:common.txt'), 'local master change')
-        with self.assertRaisesRegex(GuardError, '禁止推送 master'):
-            self.repo.preview_push(self.path)
+        self.assertEqual(self.repo.preview_push(self.path)['ref'], 'refs/heads/master')
         self.f.cmd('checkout', 'target')
         self.f.cmd('checkout', '--detach')
         with self.assertRaisesRegex(GuardError, '分离 HEAD'):

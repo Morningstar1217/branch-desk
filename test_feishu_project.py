@@ -285,7 +285,9 @@ class ScheduleTests(unittest.TestCase):
         result = self.service.overview(dict(start='2026-10-19', end='2026-10-25'))
         self.assertEqual(result['rows'][0]['points'], 0)
         self.assertEqual(result['user']['key'], 'me')
-        self.assertEqual(set(result), {'user', 'project', 'project_url', 'space_id', 'work_item_type', 'node_name', 'rows', 'total_points'})
+        self.assertEqual(set(result), {'user', 'project', 'project_url', 'space_id', 'work_item_type', 'node_name',
+                                       'rows', 'total_points', 'can_complete_node'})
+        self.assertIs(result['can_complete_node'], True)
         self.assertEqual(len(result['rows']), 1)
         self.assertEqual([name for name, _ in self.client.calls], ['search_user_info', 'list_schedule'])
 
@@ -343,6 +345,178 @@ class ScheduleTests(unittest.TestCase):
             with self.subTest(route=route), self.assertRaises(ScheduleError):
                 self.service.handle(route, {})
         self.assertEqual(len(self.client.calls), before)
+
+
+class CompleteNodeTests(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeMCP()
+        self.client.node.update(
+            form_items=[dict(form_item_type='field', field_key='delay', field_type='select',
+                             field_name='前端延期原因', value=None),
+                        dict(field_key='advice', field_type='multi-text', field_name='前端研发建议', value=None)],
+            sub_tasks=[dict(sub_task_id='321', is_finished=False), dict(sub_task_id='322', is_finished=True),
+                       dict(sub_task_id='323', is_finished=False)])
+        self.writes = []
+        self.failed_task = None
+        self.requirements = {}
+        self.transition_finishes = True
+        self.review = None
+        self.review_waits_for_development = True
+        self.review_requirements = {}
+        self.review_finishes = True
+        self.options = [dict(option_name='无延期', option_id='no_delay')]
+        self.service = FeishuProject(self.client)
+        self.data = dict(work_item_id='123', node_id='node_state_2_123', user_key='me')
+        mock = patch.object(self.client, 'call', side_effect=self.call)
+        self.read = self.client.call
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def call(self, name, args):
+        if name == 'list_workitem_field_config':
+            self.assertEqual(args['field_keys'], ['delay'])
+            return dict(list=[dict(field_key='delay', field_type='select', option=self.options)])
+        if name == 'update_field':
+            self.writes.append((name, args))
+            if not self.client.mismatch:
+                self.client.node['form_items'][0]['value'] = args['fields'][0]['field_value']
+            return
+        if name == 'update_node':
+            # This tool only updates node-specific fields, not shared work-item fields.
+            self.writes.append((name, args))
+            return
+        if name == 'update_node_subtask':
+            self.writes.append((name, args))
+            if args['task_id'] == self.failed_task:
+                raise ScheduleError('write result unknown')
+            task = next(task for task in self.client.node['sub_tasks'] if task['sub_task_id'] == args['task_id'])
+            task['is_finished'] = True
+            return
+        if name == 'get_transition_required':
+            if self.review and args['state_key'] == self.review['basic']['node_key']:
+                self.assertEqual(args, dict(project_key=PROJECT, work_item_id='123', state_key='review', mode='unfinished'))
+                return self.review_requirements
+            self.assertEqual(args, dict(project_key=PROJECT, work_item_id='123', state_key='state_2', mode='unfinished'))
+            return self.requirements
+        if name == 'transition_node':
+            self.writes.append((name, args))
+            if self.review and args['node_id'] == self.review['basic']['node_key']:
+                self.assertEqual(self.client.node['basic']['status'], 'finished')
+                if self.review_finishes:
+                    self.review['basic']['status'] = 'finished'
+                return
+            if not self.transition_finishes:
+                raise ScheduleError('transition result unknown')
+            self.client.node['basic']['status'] = 'finished'
+            if self.review and self.review_waits_for_development and self.review['basic']['status'] == 'not_started':
+                self.review['basic']['status'] = 'doing'
+            return
+        return self.read(name, args)
+
+    def add_review(self, status='not_started', owner='me'):
+        self.review = dict(basic=dict(node_key='review', name='前端code review', status=status),
+                           assignees=dict(owners=[dict(user_key=owner)]))
+        self.client.node_pages = [[self.client.node, self.review]]
+
+    def test_resolves_node_uuid_and_only_writes_pending_tasks(self):
+        result = self.service.handle('complete-node', self.data)
+        target = dict(project_key=PROJECT, work_item_id='123', node_id='state_2')
+        self.assertEqual(self.writes, [
+            ('update_field', dict(project_key=PROJECT, work_item_id='123',
+                                  fields=[dict(field_key='delay', field_value='no_delay')])),
+            ('update_node_subtask', dict(target, action='confirm', task_id='321')),
+            ('update_node_subtask', dict(target, action='confirm', task_id='323')),
+            ('transition_node', dict(target, action='confirm')),
+        ])
+        self.assertTrue(result['completed'])
+        self.assertEqual(self.client.node['basic']['status'], 'finished')
+        self.writes.clear()
+        self.assertTrue(self.service.handle('complete-node', self.data)['completed'])
+        self.assertEqual(self.writes, [])
+
+    def test_completes_review_after_confirming_development_and_skips_completed_nodes(self):
+        self.add_review()
+        result = self.service.handle('complete-node', self.data)
+        self.assertTrue(result['completed'])
+        self.assertIn('前端code review', result['message'])
+        self.assertEqual([args['node_id'] for name, args in self.writes if name == 'transition_node'], ['state_2', 'review'])
+        self.assertEqual(self.review['basic']['status'], 'finished')
+        self.writes.clear()
+        self.assertTrue(self.service.handle('complete-node', self.data)['completed'])
+        self.assertEqual(self.writes, [])
+
+    def test_review_for_a_different_owner_is_not_completed(self):
+        self.add_review(owner='other')
+        with self.assertRaisesRegex(ScheduleError, '前端开发.*已完成，.*前端code review.*负责人'):
+            self.service.handle('complete-node', self.data)
+        self.assertEqual([args['node_id'] for name, args in self.writes if name == 'transition_node'], ['state_2'])
+
+    def test_review_required_fields_block_transition_and_retry_only_completes_review(self):
+        self.add_review()
+        self.review_requirements = dict(node_fields=[dict(field_key='owner', finished=False)])
+        with self.assertRaisesRegex(ScheduleError, '前端开发.*已完成，.*前端code review.*owner'):
+            self.service.handle('complete-node', self.data)
+        self.assertEqual([args['node_id'] for name, args in self.writes if name == 'transition_node'], ['state_2'])
+        self.writes.clear()
+        self.review_requirements = {}
+        self.assertTrue(self.service.handle('complete-node', self.data)['completed'])
+        self.assertEqual(self.writes, [('transition_node', dict(project_key=PROJECT, work_item_id='123',
+                                                               node_id='review', action='confirm'))])
+
+    def test_review_must_be_active_and_read_back_as_finished(self):
+        self.add_review()
+        self.review_waits_for_development = False
+        with patch('feishu_project.time.sleep'), self.assertRaisesRegex(ScheduleError, '前端code review.*尚未开始'):
+            self.service.handle('complete-node', self.data)
+        self.assertEqual([args['node_id'] for name, args in self.writes if name == 'transition_node'], ['state_2'])
+        self.writes.clear()
+        self.review['basic']['status'] = 'doing'
+        self.review_finishes = False
+        with self.assertRaisesRegex(ScheduleError, '前端code review.*回读显示节点尚未完成'):
+            self.service.handle('complete-node', self.data)
+        self.assertEqual([args['node_id'] for name, args in self.writes if name == 'transition_node'], ['review'])
+
+    def test_blocked_preconditions_cause_no_writes(self):
+        with self.assertRaisesRegex(ScheduleError, '身份已变化'):
+            self.service.handle('complete-node', dict(self.data, user_key='other'))
+        owners = self.client.node['assignees']['owners']
+        self.client.node['assignees']['owners'] = [dict(user_key='other')]
+        with self.assertRaisesRegex(ScheduleError, '本人负责'):
+            self.service.handle('complete-node', self.data)
+        self.client.node['assignees']['owners'] = owners
+        self.options.clear()
+        with self.assertRaisesRegex(ScheduleError, '无法确认「无延期」'):
+            self.service.handle('complete-node', self.data)
+        self.assertEqual(self.writes, [])
+
+    def test_field_write_needs_readback_before_completing_tasks(self):
+        self.client.mismatch = True
+        with self.assertRaisesRegex(ScheduleError, '尚未开始勾选子任务'):
+            self.service.handle('complete-node', self.data)
+        self.assertEqual([name for name, _ in self.writes], ['update_field'])
+
+    def test_partial_result_reports_only_completed_tasks_and_can_resume(self):
+        self.failed_task = '323'
+        with self.assertRaisesRegex(ScheduleError, '已完成 2/3'):
+            self.service.handle('complete-node', self.data)
+        self.writes.clear()
+        self.failed_task = None
+        self.assertTrue(self.service.handle('complete-node', self.data)['completed'])
+        self.assertEqual([(name, args.get('task_id')) for name, args in self.writes],
+                         [('update_node_subtask', '323'), ('transition_node', None)])
+
+    def test_pending_required_field_blocks_transition(self):
+        self.requirements = dict(form_items=[dict(key='advice', finished=False)])
+        with self.assertRaisesRegex(ScheduleError, '前端研发建议'):
+            self.service.handle('complete-node', self.data)
+        self.assertNotIn('transition_node', [name for name, _ in self.writes])
+        self.assertEqual(self.client.node['basic']['status'], 'doing')
+
+    def test_transition_readback_must_confirm_finished(self):
+        self.transition_finishes = False
+        with self.assertRaisesRegex(ScheduleError, '回读显示节点尚未完成'):
+            self.service.handle('complete-node', self.data)
+        self.assertEqual([name for name, _ in self.writes].count('transition_node'), 1)
 
 
 class ReleaseOverviewTests(unittest.TestCase):

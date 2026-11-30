@@ -154,12 +154,12 @@ class BackendServiceTests(unittest.TestCase):
         rows = self.manager.evidence(self.path, [dict(pid=4321, cwd=self.path, ports=[8185])], {4321: 'new'}, {})
         self.assertFalse(rows[0]['managed_launcher'])
 
-    def test_backend_update_api_checks_running_service_before_git_and_blocks_master(self):
+    def test_backend_update_api_checks_running_service_for_every_branch(self):
         import json
         from server import Handler
         self.repo.batch = SimpleNamespace(guard=Mock())
         self.repo.update_branch = Mock()
-        for branch, active in (('feat/backend', True), ('master', False), ('feat/backend', False)):
+        for branch, active in (('feat/backend', True), ('master', True), ('master', False), ('feat/backend', False)):
             self.status['items'][self.path]['status'] = 'running' if active else 'stopped'
             handler = Handler.__new__(Handler)
             body = json.dumps(dict(self.data, branch=branch, head='a' * 40, confirmed=True)).encode()
@@ -172,7 +172,7 @@ class BackendServiceTests(unittest.TestCase):
             handler.reply = Mock()
             self.repo.update_branch.reset_mock()
             handler.do_POST()
-            if active or branch == 'master':
+            if active:
                 self.repo.update_branch.assert_not_called()
                 self.assertEqual(handler.reply.call_args.args[0], 400)
             else:

@@ -22,6 +22,7 @@ function fixture(pinned = null) {
     async fetch(url, options) {
       const route = url.slice(5), data = options.body ? JSON.parse(options.body) : {}; f.calls.push({ route, data });
       let result;
+      if (route === 'merge/prepare' && f.prepareHttpCode === 404) return { ok: false, status: 404, json: async () => ({ error: '接口不存在' }) };
       if (f.handlers[route]) result = await f.handlers[route](data);
       else if (route === 'overview') result = f.overview;
       else if (route === 'preferences') {
@@ -77,7 +78,7 @@ function fixture(pinned = null) {
 }
 let checks = 0;
 async function check(name, fn) { const f = fixture(); try { await f.ready(); await fn(f); checks++; console.log('ok - ' + name); } finally { f.close(); } }
-function mergedCleanupFixture(f) {
+function mergedCleanupFixture(f, ignoredFiles = []) {
   const ui = f.ui, base = 'a'.repeat(40);
   ui.bulkCleanupDialog.value = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
   f.handlers['branch/merged/list'] = async () => ({ root: '/fixture', base_ref: 'refs/remotes/origin/master', base,
@@ -85,7 +86,7 @@ function mergedCleanupFixture(f) {
   f.handlers['branch/merged/preview'] = async data => {
     const tree = f.trees.find(tree => tree.ref === data.ref);
     return { plan: tree.ref + '-plan', ...tree, head: 'b'.repeat(40), root_path: '/fixture', base_ref: 'refs/remotes/origin/master', base,
-      force: data.discard_ignored, ignored: data.discard_ignored ? [{ path: 'node_modules/', kind: '目录', count: 3 }] : [], generated: [] };
+      force: data.discard_ignored, ignored: data.discard_ignored ? ignoredFiles : [], generated: [] };
   };
   f.handlers['branch/merged/delete'] = async data => {
     const tree = f.trees.find(tree => tree.ref + '-plan' === data.plan);
@@ -118,6 +119,281 @@ async function unlinkFixture(f, count = 2) {
   return ui;
 }
 (async () => {
+  await check('merge review renders preflight states and keeps actual conflicts separate from folded Git logs', async f => {
+    const html = read('index.html'), errors = [];
+    const compile = template => f.vue.compile(template, {
+      decodeEntities: value => value, onError: error => errors.push(error.message),
+    });
+    const previewTemplate = html.slice(html.indexOf('<section v-if="plan"'), html.indexOf('<section v-else-if="!commitPreview'));
+    const resultTemplate = html.match(/<section v-if="result \|\| resolution \|\| previousResolution"[\s\S]*?<\/section>/)[0];
+    const preview = compile(previewTemplate), result = compile(resultTemplate);
+    assert.deepEqual(errors, []);
+    function nodes(node, parents = [], found = []) {
+      if (Array.isArray(node)) node.forEach(child => nodes(child, parents, found));
+      else if (node && typeof node === 'object') {
+        found.push({ node, parents });
+        nodes(node.children, [...parents, node], found);
+      }
+      return found;
+    }
+    function text(node) {
+      if (typeof node === 'string') return node;
+      if (Array.isArray(node)) return node.map(text).join('');
+      return node && typeof node === 'object' ? text(node.children) : '';
+    }
+    const renderPreview = preflight => preview(f.vue.proxyRefs({ ...f.ui,
+      state: f.snapshot(f.trees[0]),
+      plan: { count: 2, sourceSha: 'abc', patch: '', preflight },
+    }), []);
+    assert.match(text(renderPreview({ status: 'clean', files: [] })), /Git 冲突预检通过/);
+    const conflictPreview = text(renderPreview({ status: 'conflicts', files: ['甲.spec.cjs', '乙.vue'] }));
+    assert.match(conflictPreview, /预计有 2 个冲突文件/);
+    assert.match(conflictPreview, /甲.spec.cjs乙.vue/);
+    assert.match(text(renderPreview({ status: 'unavailable', files: [] })), /冲突预检暂不可用/);
+    assert.doesNotMatch(text(renderPreview(undefined)), /Git 冲突预检通过/);
+
+    const renderResult = kind => result(f.vue.proxyRefs({ ...f.ui, canCommit: false,
+      state: { conflicts: ['甲.spec.cjs', '乙.vue'] }, resolution: null, previousResolution: null,
+      result: { kind, output: 'Auto-merging AGENTS.md\nCONFLICT (content)', reused: 1 },
+    }), []);
+    const rendered = renderResult('conflicts'), entries = nodes(rendered);
+    assert.match(text(rendered), /当前冲突文件 2 个/);
+    assert.match(text(rendered), /历史解法已填入 1 个文件/);
+    const log = entries.find(({ node }) => node.type === 'details' && text(node).includes('查看 Git 合并日志'));
+    assert.equal(log.node.props.open, false);
+    assert(entries.filter(({ node }) => node.type === 'pre').every(({ parents }) => parents.includes(log.node)));
+    assert.equal(nodes(renderResult('failed')).find(({ node }) => node.type === 'details').node.props.open, true);
+  });
+  await check('one merge action updates, applies the source and stops at the local commit preview', async f => {
+    const ui = f.ui, tree = f.trees[1], source = f.trees[2].ref;
+    await ui.enterReview(tree); ui.source.value = source; await f.settle(); f.calls.length = 0;
+    f.handlers['merge/prepare'] = async data => {
+      assert.deepEqual(data, { sources: [source], targets: [tree.ref] });
+      f.snapshotOverrides = { head: 'updated' };
+      return { status: 'ready', preparation: 'prepared-token', updates: [] };
+    };
+    f.handlers.preview = async data => {
+      assert.deepEqual(data, { path: tree.path, ref: source, preparation: 'prepared-token' });
+      assert.equal(ui.state.value.head, 'updated');
+      return { plan: 'latest-plan', count: 1, state: f.snapshot(tree), source, sourceSha: 'incoming', preflight: { status: 'clean', files: [] } };
+    };
+    f.handlers.merge = async data => {
+      assert.deepEqual(data, { plan: 'latest-plan' });
+      f.snapshotOverrides = { head: 'updated', operations: ['MERGE_HEAD'], blocked: '合并待提交' };
+      return { kind: 'pending', state: f.snapshot(tree) };
+    };
+    f.handlers['commit/preview'] = async data => {
+      assert.deepEqual(data, { path: tree.path });
+      return { plan: 'commit-plan', mode: 'merge', branch: tree.branch, message: 'merge: fixture' };
+    };
+    await Promise.all([ui.merge(), ui.merge()]);
+    assert.deepEqual(f.calls.map(call => call.route), ['merge/prepare', 'overview', 'status', 'preview', 'merge', 'commit/preview']);
+    assert.equal(ui.plan.value, null); assert.equal(ui.busy.value, false);
+    assert.equal(ui.commitPreview.value.plan, 'commit-plan');
+    assert.equal(ui.commitMessage.value, 'merge: fixture');
+    assert.equal(ui.confirmation.value, null);
+    assert.equal(ui.source.value, source); assert(ui.fetchedAt.value);
+  });
+  await check('already integrated sources and blocked targets never execute the automatic merge', async f => {
+    const ui = f.ui, tree = f.trees[1];
+    await ui.enterReview(tree); ui.source.value = f.trees[2].ref; await f.settle(); f.calls.length = 0;
+    f.handlers['merge/prepare'] = async () => ({ status: 'ready', preparation: 'ready-token' });
+    f.handlers.preview = async () => ({ plan: 'merge-plan', count: 0, state: f.snapshot(tree) });
+    await ui.merge();
+    assert.equal(ui.plan.value.count, 0);
+    ui.plan.value = null;
+    f.handlers.preview = async () => ({ plan: 'blocked-plan', count: 1, state: { ...f.snapshot(tree), blocked: '工作区已变化' } });
+    await ui.merge();
+    assert.match(ui.error.value, /工作区已变化/);
+    assert(!f.calls.some(call => ['merge', 'commit/preview', 'commit', 'push'].includes(call.route)));
+  });
+  await check('conflict polling opens the commit review only after Codex succeeds', async f => {
+    const ui = f.ui, tree = f.trees[1];
+    await ui.enterReview(tree); ui.source.value = f.trees[2].ref; await f.settle(); f.calls.length = 0;
+    let poll;
+    f.context.setTimeout = (fn, delay) => { if (delay === 2500) poll = fn; return 0; };
+    f.handlers['merge/prepare'] = async () => ({ status: 'ready', preparation: 'ready-token' });
+    f.handlers.preview = async () => ({ plan: 'merge-plan', count: 1, state: f.snapshot(tree) });
+    f.handlers.merge = async () => {
+      f.snapshotOverrides = { operations: ['MERGE_HEAD'], conflicts: ['conflict.txt'], resolution: { status: 'running' } };
+      return { kind: 'conflicts', state: f.snapshot(tree) };
+    };
+    f.handlers['commit/preview'] = async () => ({ plan: 'reviewed-commit', mode: 'merge', branch: tree.branch, message: 'merge: fixture' });
+    await ui.merge(); await f.settle();
+    assert.equal(ui.commitPreview.value, null);
+    await poll();
+    assert.equal(ui.commitPreview.value, null);
+    f.snapshotOverrides.conflicts = [];
+    f.snapshotOverrides.resolution.status = 'succeeded';
+    await poll();
+    assert.equal(ui.commitPreview.value.plan, 'reviewed-commit');
+    assert(!f.calls.some(call => ['conflicts/resolve', 'commit', 'push'].includes(call.route)));
+    ui.cancelCommitPreview();
+    await ui.refreshStatus();
+    assert.equal(ui.commitPreview.value, null);
+    assert.equal(ui.canCommit.value, true);
+  });
+  await check('an old preparation backend gives restart guidance before any source preview', async f => {
+    const ui = f.ui, tree = f.trees[1];
+    await ui.enterReview(tree); ui.source.value = f.trees[2].ref; await f.settle(); f.calls.length = 0;
+    f.prepareHttpCode = 404;
+    await ui.merge();
+    assert.match(ui.error.value, /后台版本较旧.*重启后台.*重新连接工作台/);
+    assert.equal(ui.busy.value, false); assert.equal(ui.plan.value, null);
+    assert.equal(f.calls.filter(call => call.route === 'merge/prepare').length, 1);
+    assert.equal(f.calls.filter(call => call.route === 'preview').length, 0);
+  });
+  await check('diverged preparation opens update review and preserves the selected source without previewing its merge', async f => {
+    const ui = f.ui, tree = f.trees[1], source = f.trees[2].ref;
+    await ui.enterReview(tree); ui.source.value = source; await f.settle(); f.calls.length = 0;
+    const task = { kind: 'update', status: 'running', summary: 'Codex 正在检查分叉更新…' };
+    f.snapshotOverrides = { operations: ['MERGE_HEAD'], resolution: task };
+    f.handlers['merge/prepare'] = async () => ({ status: 'codex', kind: 'pending', output: 'remote integration', state: f.snapshot(tree), updates: [] });
+    await ui.merge(); await f.settle();
+    assert.equal(ui.plan.value, null); assert.equal(ui.result.value.kind, 'pending');
+    assert.equal(ui.source.value, source); assert.equal(ui.mergePane.value, 'review');
+    assert.equal(ui.resolving.value, true); assert.equal(ui.busy.value, false);
+    assert(!f.calls.some(call => ['preview', 'merge', 'commit', 'push'].includes(call.route)));
+  });
+  await check('a divergent update resumes the original source only after explicit update commit confirmation', async f => {
+    const ui = f.ui, tree = f.trees[1], source = f.trees[2].ref;
+    await ui.enterReview(tree); ui.source.value = source; await f.settle(); f.calls.length = 0;
+    let poll;
+    f.context.setTimeout = (fn, delay) => { if (delay === 2500) poll = fn; return 0; };
+    const resolution = { kind: 'update', status: 'running' };
+    f.snapshotOverrides = { operations: ['MERGE_HEAD'], blocked: '合并待提交', resolution };
+    f.handlers['merge/prepare'] = async () => f.snapshotOverrides.head ?
+      { status: 'ready', preparation: 'ready-token' } : { status: 'codex', kind: 'pending', state: f.snapshot(tree) };
+    f.handlers['commit/preview'] = async () => ({ plan: f.snapshotOverrides.head ? 'source-commit' : 'update-commit',
+      mode: 'merge', branch: tree.branch, message: 'merge: fixture' });
+    f.handlers.commit = async data => {
+      assert.deepEqual(data, { plan: 'update-commit' });
+      f.snapshotOverrides = { head: 'updated' };
+      return { sha: 'updated', state: f.snapshot(tree) };
+    };
+    f.handlers.preview = async data => {
+      assert.deepEqual(data, { path: tree.path, ref: source, preparation: 'ready-token' });
+      return { plan: 'source-merge', count: 1, state: f.snapshot(tree) };
+    };
+    f.handlers.merge = async data => {
+      assert.deepEqual(data, { plan: 'source-merge' });
+      f.snapshotOverrides.operations = ['MERGE_HEAD'];
+      return { kind: 'pending', state: f.snapshot(tree) };
+    };
+    await ui.merge(); await f.settle();
+    resolution.status = 'succeeded';
+    await poll();
+    assert.equal(ui.commitPreview.value.plan, 'update-commit');
+    assert(!f.calls.some(call => ['commit', 'merge'].includes(call.route)));
+    await ui.commitMerge();
+    assert.equal(ui.commitPreview.value.plan, 'source-commit');
+    assert.equal(f.calls.filter(call => call.route === 'commit').length, 1);
+    assert(!f.calls.some(call => call.route === 'push'));
+  });
+  await check('failed preparation rereads completed updates and leaves merging retryable', async f => {
+    const ui = f.ui, tree = f.trees[1];
+    await ui.enterReview(tree); ui.source.value = f.trees[2].ref; await f.settle(); f.calls.length = 0;
+    f.handlers['merge/prepare'] = async () => { f.snapshotOverrides = { head: 'already-updated' }; throw Error('later target update failed'); };
+    await ui.merge();
+    assert.equal(ui.state.value.head, 'already-updated'); assert.equal(ui.plan.value, null);
+    assert.equal(ui.busy.value, false); assert.equal(ui.mergeReason.value, '');
+    assert.match(ui.error.value, /later target update failed/); assert(!f.calls.some(call => call.route === 'preview'));
+  });
+  await check('an update review survives a failed list refresh and starts polling the actual updated target', async f => {
+    const ui = f.ui, tree = f.trees[1], source = f.trees[2].ref;
+    await ui.enterReview(f.trees[2]); await f.settle(); f.calls.length = 0;
+    const state = { ...f.snapshot(tree), operations: ['MERGE_HEAD'], resolution: { kind: 'update', status: 'running', summary: '正在检查分叉更新' } };
+    f.handlers['merge/prepare'] = async () => ({ status: 'codex', kind: 'pending', state, output: 'remote integration' });
+    f.handlers.overview = async () => { throw Error('list unavailable'); };
+    const prepared = await ui.prepareMerge([source], [tree.ref]);
+    await ui.reviewUpdate(prepared, [source]); await f.settle();
+    assert.equal(ui.path.value, tree.path); assert.equal(ui.state.value.branch, tree.branch);
+    assert.equal(ui.resolving.value, true); assert.equal(ui.source.value, source);
+    assert.equal(ui.mergePane.value, 'review'); assert.equal(ui.plan.value, null);
+    assert.match(ui.error.value, /分叉更新已进入合并处理.*list unavailable/);
+    assert(!f.calls.some(call => ['preview', 'merge', 'commit', 'push'].includes(call.route)));
+  });
+  await check('a ready update with a failed list refresh retains the new HEAD and stops before source preview', async f => {
+    const ui = f.ui, tree = f.trees[1];
+    await ui.enterReview(tree); ui.source.value = f.trees[2].ref; await f.settle(); f.calls.length = 0;
+    f.handlers['merge/prepare'] = async () => { f.snapshotOverrides = { head: 'updated' }; return { status: 'ready', preparation: 'ready-token' }; };
+    f.handlers.overview = async () => { throw Error('list unavailable'); };
+    await ui.merge();
+    assert.equal(ui.state.value.head, 'updated'); assert.equal(ui.busy.value, false);
+    assert.equal(ui.plan.value, null); assert.match(ui.error.value, /list unavailable/);
+    assert(!f.calls.some(call => call.route === 'preview'));
+  });
+  await check('one fixed action area switches between branch actions and guarded preview confirmations', async f => {
+    const ui = f.ui, tree = f.trees[1]; await ui.enterReview(tree);
+    ui.source.value = f.trees[2].ref; await f.settle();
+    const html = read('index.html'), navigation = html.slice(html.indexOf('<div class="merge-review-navigation">'), html.indexOf('<div class="merge-content"'));
+    assert(!navigation.includes('current-branch-actions'), 'Navigation does not duplicate branch actions');
+    const start = html.indexOf('<div v-if="state" class="workspace-action-bar"');
+    const bar = html.slice(start, html.indexOf('</section>', start));
+    const errors = [], render = f.vue.compile(bar, { decodeEntities: value => value, onError: error => errors.push(error.message) });
+    assert.deepEqual(errors, []);
+    const overrides = {}, model = new Proxy(f.vue.proxyRefs(ui), { get: (target, key) => key in overrides ? overrides[key] : target[key] });
+    const walk = value => Array.isArray(value) ? value.flatMap(walk) : value && typeof value === 'object' ? [value, ...walk(value.children)] : [];
+    const text = value => typeof value === 'string' ? value : Array.isArray(value) ? value.map(text).join('') : value && typeof value === 'object' ? text(value.children) : '';
+    const buttons = () => walk(render(model, [])).filter(node => node.type === 'button');
+    const button = label => buttons().find(node => text(node) === label);
+    const labels = () => buttons().map(text);
+    const idle = ['更新', '合并', '提交', '推送'];
+    assert.deepEqual([...labels()].sort(), [...idle].sort());
+    assert.equal(button('更新').props.disabled, false);
+    assert.equal(button('合并').props.disabled, false);
+    assert.equal(button('提交').props.disabled, false, 'A clean cached snapshot still permits reading current changes');
+    assert.equal(button('推送').props.disabled, false);
+    ui.busy.value = true;
+    assert(buttons().every(node => node.props.disabled), 'Busy state blocks all ordinary branch actions');
+    ui.busy.value = false;
+    overrides.canReviewResolution = true;
+    assert(labels().includes('检查修复结果'), 'Repair review uses the same fixed area');
+    delete overrides.canReviewResolution;
+    const originalPath = ui.path.value, originalSource = ui.source.value;
+    async function previewCase(field, value, expected, inspect = () => {}) {
+      ui[field].value = value; await f.settle();
+      assert.deepEqual(labels(), expected);
+      assert(!labels().some(label => idle.includes(label)), 'A preview replaces unrelated branch actions');
+      await inspect();
+      ui.busy.value = true;
+      assert(buttons().every(node => node.props.disabled), `${field} remains guarded during execution`);
+      ui.busy.value = false; f.calls.length = 0;
+      button(expected[0]).props.onClick({}); await f.settle();
+      assert.equal(ui[field].value, null);
+      assert.equal(ui.path.value, originalPath); assert.equal(ui.source.value, originalSource);
+      assert.deepEqual(f.calls, [], 'Cancelling preserves selection and performs no API mutation');
+    }
+    overrides.canPush = true;
+    await previewCase('pushPreview', { plan: 'push', branch: tree.branch, remote: 'origin' },
+      ['取消', `确认推送到 origin/${tree.branch}`], () => assert.equal(button(`确认推送到 origin/${tree.branch}`).props.disabled, false));
+    delete overrides.canPush;
+    await previewCase('commitPreview', { mode: 'select', branch: tree.branch, files: [{ path: 'src/changed.js', unstaged: true }] },
+      ['取消', '重新读取改动', '暂存所选并预览提交'], () => {
+        assert.equal(button('暂存所选并预览提交').props.disabled, true);
+        ui.stageFiles.value = ['src/changed.js'];
+        assert.equal(button('暂存所选并预览提交').props.disabled, false);
+      });
+    ui.stageFiles.value = []; ui.commitMessage.value = 'fix: M-2 需求调整'; overrides.canConfirmCommit = true;
+    await previewCase('commitPreview', { mode: 'worktree', branch: tree.branch, message: ui.commitMessage.value },
+      ['取消', `确认提交到 ${tree.branch}`], () => {
+        assert.equal(button(`确认提交到 ${tree.branch}`).props.disabled, false);
+        const message = ui.commitMessage.value; ui.commitMessage.value = message + '补充';
+        assert(labels().includes('更新预览'));
+        assert.equal(button(`确认提交到 ${tree.branch}`).props.disabled, true, 'Changed message requires a refreshed preview');
+        ui.commitMessage.value = message;
+      });
+    delete overrides.canConfirmCommit;
+    await previewCase('plan', { plan: 'merge', count: 0 }, ['关闭预览']);
+    overrides.canReviewResolution = true;
+    await previewCase('resolutionPreview', { branch: tree.branch, files: ['src/conflict.js'] }, ['取消检查', '确认暂存冲突文件'], () => {
+      assert.equal(button('确认暂存冲突文件').props.disabled, false);
+      overrides.canReviewResolution = false;
+      assert.equal(button('确认暂存冲突文件').props.disabled, true);
+      overrides.canReviewResolution = true;
+    });
+    assert(!html.includes('单次合并后待提交'));
+  });
   await check('unified refresh fetches before reading the list and internal refresh remains local', async f => {
     const ui = f.ui;
     await ui.refresh(); assert(!f.calls.some(call => call.route === 'fetch'));
@@ -310,9 +586,17 @@ async function unlinkFixture(f, count = 2) {
     const count = f.calls.length;
     await ui.executeBulkCleanup(); assert.equal(f.calls.length, count, 'Completed plans cannot be replayed');
   });
-  await check('ignored files are listed in a cancellable second confirmation and never deleted after cancellation', async f => {
-    const ui = mergedCleanupFixture(f);
-    await ui.openBulkCleanup('merged', [], true);
+  await check('merged cleanup defaults to ignored files and still requires a cancellable second confirmation', async f => {
+    const ui = mergedCleanupFixture(f, [{ path: 'node_modules/', kind: '目录', count: 3 }]);
+    await ui.openBulkCleanup('merged');
+    assert.equal(ui.bulkCleanupDiscardIgnored.value, true);
+    assert.equal(f.calls.at(-1).data.discard_ignored, true);
+    await ui.openBulkCleanup('merged', [], false);
+    assert.equal(ui.bulkCleanupDiscardIgnored.value, false);
+    assert.equal(f.calls.at(-1).data.discard_ignored, false);
+    ui.closeBulkCleanup(); await ui.openBulkCleanup('merged');
+    assert.equal(ui.bulkCleanupDiscardIgnored.value, true, 'Reopening restores the requested default');
+    assert.equal(f.calls.at(-1).data.discard_ignored, true);
     ui.bulkCleanupSelected.value = [f.trees[1].ref];
     await ui.previewBulkCleanup();
     const cancel = ui.executeBulkCleanup(); await f.settle();
@@ -377,15 +661,16 @@ async function unlinkFixture(f, count = 2) {
       const tree = f.trees.find(tree => tree.ref + '-plan' === data.plan);
       return { branch: tree.branch, path: tree.path, head: 'abc' };
     };
-    await ui.openBulkCleanup('release'); ui.selectAllBulkCleanup(); await ui.previewBulkCleanup();
+    await ui.openBulkCleanup('release'); assert.equal(ui.bulkCleanupDiscardIgnored.value, false); ui.selectAllBulkCleanup(); await ui.previewBulkCleanup();
     assert.equal(ui.bulkCleanupReady.value, true); await ui.executeBulkCleanup();
-    assert.equal(f.calls.filter(call => call.route === 'worktree/release').length, 2);
+    assert.equal(f.calls.filter(call => call.route === 'worktree/release').length, 3);
+    assert(f.calls.some(call => call.route === 'worktree/release' && call.data.plan === 'refs/heads/master-plan'));
     assert(ui.bulkCleanupResults.value.every(row => row.status === 'succeeded'));
     ui.closeBulkCleanup(); f.calls.length = 0;
     f.handlers['branch/delete/preview'] = async data => ({ ...f.uncreated, plan: 'delete-plan', ref: data.ref, head: 'abc',
       base: 'abc', base_ref: 'origin/new', upstream: 'origin/new', root_head: 'root', root_branch: 'master', root_path: '/fixture', force: false });
     f.handlers['branch/delete'] = async () => ({ branch: f.uncreated.branch });
-    await ui.openBulkCleanup('delete'); ui.selectAllBulkCleanup(); await ui.previewBulkCleanup(); await ui.executeBulkCleanup();
+    await ui.openBulkCleanup('delete'); assert.equal(ui.bulkCleanupDiscardIgnored.value, false); ui.selectAllBulkCleanup(); await ui.previewBulkCleanup(); await ui.executeBulkCleanup();
     assert.equal(f.calls.filter(call => call.route === 'branch/delete/preview').length, 2, 'Existing deletion renews a one-use preview after config changes');
     assert.equal(f.calls.filter(call => call.route === 'branch/delete').length, 1);
     assert.equal(ui.bulkCleanupResults.value[0].status, 'succeeded');
@@ -464,10 +749,13 @@ async function unlinkFixture(f, count = 2) {
     const html = read('index.html');
     assert(!/branchMenu|toggleBranchMenu|closeBranchMenu|branch-more|branch-menu-row/.test(html));
     const details = html.slice(html.indexOf('<section :id="branchDetailsId(w)"'), html.indexOf('</section></td></tr>'));
-    for (const action of ['updateBranch(w)', 'pinBranch(w)', 'copyPath(w.path)', 'openService(w)', 'previewRelease(w)', 'previewBranchDelete(w)']) {
+    for (const action of ['pinBranch(w)', 'copyPath(w.path)', 'openService(w)', 'previewRelease(w)', 'previewBranchDelete(w)']) {
       assert(details.includes(action), `${action} stays in the single disclosure`);
       assert.equal(details.split(action).length - 1, 1, `${action} appears once`);
     }
+    assert(!details.includes('updateBranch(w)'));
+    const actions = html.slice(html.indexOf('<div class="branch-row-actions">'), html.indexOf('</div></td>', html.indexOf('<div class="branch-row-actions">')));
+    assert(actions.includes('updateBranch(w)'), 'Update remains visible in the branch row');
     assert(html.includes('@keydown.esc.stop="closeBranchDetails()"'));
     assert(!details.includes('复制名称'));
     ui.toggleBranchDetails(tree); ui.search.value = 'no matching branch'; await f.settle();
@@ -494,6 +782,37 @@ async function unlinkFixture(f, count = 2) {
     assert.equal(ui.treeFilter.value, 'worktree'); assert.equal(ui.search.value, '需求');
     assert.match(ui.message.value, /已更新/);
   });
+  for (const completedStatus of ['succeeded', 'failed']) {
+    await check(`a divergent update enters the confirmed branch review and retains a ${completedStatus} Codex result`, async f => {
+      const ui = f.ui, tree = f.trees[1];
+      await ui.enterReview(f.trees[2]);
+      const task = { kind: 'update', status: 'running', summary: 'Codex 正在检查分叉更新…', url: '', warning: '' };
+      f.handlers['branch/update'] = async () => {
+        f.snapshotOverrides = { operations: ['MERGE_HEAD'], resolution: task, status: 'A incoming.txt' };
+        return { status: 'codex', kind: 'pending', output: 'merge pending', state: f.snapshot(tree) };
+      };
+      const pending = ui.updateBranch(tree); await f.settle();
+      assert.match(ui.confirmation.value.message, /历史分叉.*Codex/);
+      ui.finishConfirmation(true); await pending;
+      assert.equal(ui.path.value, tree.path);
+      assert.equal(ui.mergePane.value, 'review');
+      assert.equal(ui.result.value.kind, 'pending');
+      assert.equal(ui.resolving.value, true);
+      assert.equal(ui.canUpdateBranch(f.trees[2]), false);
+      assert.match(ui.resultTitle.value, /Codex.*分叉更新/);
+      assert(!ui.message.value.includes('已与 origin 同名分支一致'));
+      task.status = completedStatus;
+      task.url = 'codex://threads/update-fixture';
+      task.summary = completedStatus === 'failed' ? '必要检查受阻' : '分叉更新检查通过';
+      await ui.refreshStatus(); await f.settle();
+      assert.equal(ui.resolving.value, false);
+      assert.equal(ui.resolution.value.status, completedStatus);
+      assert.equal(ui.resolution.value.url, 'codex://threads/update-fixture');
+      assert.equal(ui.previousResolution.value, null);
+      assert.match(ui.resultTitle.value, completedStatus === 'failed' ? /未完成/ : /等待审查与提交/);
+      assert.equal(f.calls.filter(call => call.route === 'branch/update').length, 1);
+    });
+  }
   await check('branch conversation opens the matching worktree in Codex before the service action', async f => {
     const ui = f.ui, tree = f.trees[1];
     const html = read('index.html'), actions = html.slice(html.indexOf('class="branch-row-actions"'), html.indexOf('</div></td>', html.indexOf('class="branch-row-actions"')));
@@ -506,6 +825,110 @@ async function unlinkFixture(f, count = 2) {
     await ui.openBranchConversation(f.uncreated);
     await ui.openBranchConversation({ ...tree, missing: true });
     assert.equal(f.calls.length, 0);
+  });
+  await check('current branch review reads changes added after a clean snapshot while a source is selected', async f => {
+    const ui = f.ui, tree = f.trees[1], source = f.trees[2];
+    await ui.enterReview(tree);
+    ui.chooseSource(source); await f.settle();
+    assert.equal(ui.canCommitCurrent.value, false);
+    assert.equal(ui.currentCommitReason.value, '');
+    f.snapshotOverrides = { status: ' M src/changed.js' };
+    f.calls.length = 0;
+    await ui.reviewCurrentChanges();
+    assert.deepEqual(plain(f.calls), [{ route: 'changes', data: { path: tree.path } }]);
+    assert.equal(ui.commitPreview.value.mode, 'select');
+    assert.equal(ui.commitPreview.value.files[0].path, 'src/changed.js');
+    assert.equal(ui.state.value.status, ' M src/changed.js');
+    assert.equal(ui.canCommitCurrent.value, true);
+    assert.equal(ui.path.value, tree.path);
+    assert.equal(ui.source.value, source.ref);
+  });
+  await check('a genuinely clean current branch opens an empty read-only review and cannot stage or commit', async f => {
+    const ui = f.ui, tree = f.trees[1];
+    await ui.enterReview(tree);
+    f.changeFiles = []; f.calls.length = 0;
+    await ui.reviewCurrentChanges();
+    assert.equal(ui.commitPreview.value.mode, 'select');
+    assert.deepEqual(plain(ui.commitPreview.value.files), []);
+    assert.equal(ui.canCommitCurrent.value, false);
+    const html = read('index.html'), start = html.indexOf('<div v-if="state" class="workspace-action-bar"');
+    const render = f.vue.compile(html.slice(start, html.indexOf('</section>', start)), { decodeEntities: value => value });
+    const walk = value => Array.isArray(value) ? value.flatMap(walk) : value && typeof value === 'object' ? [value, ...walk(value.children)] : [];
+    const buttons = walk(render(f.vue.proxyRefs(ui), [])).filter(node => node.type === 'button');
+    assert.equal(buttons.find(node => node.children === '暂存所选并预览提交').props.disabled, true);
+    await ui.stageCurrentFiles();
+    ui.commitPreview.value = { ...ui.commitPreview.value, mode: 'worktree', message: ui.commitMessage.value };
+    assert.equal(ui.canConfirmCommit.value, false);
+    await ui.previewCommit();
+    await ui.commitMerge();
+    assert.deepEqual(plain(f.calls), [{ route: 'changes', data: { path: tree.path } }], 'Empty reviews never stage or create a commit');
+  });
+  await check('selecting and clearing a source preserve the current workspace, description and independent previews', async f => {
+    const ui = f.ui, tree = f.trees[1], source = f.trees[2];
+    f.snapshotOverrides = { status: ' M src/changed.js' };
+    await ui.enterReview(tree); f.calls.length = 0;
+    ui.commitMessage.value = 'fix: preserve the current description';
+    const message = ui.commitMessage.value;
+    for (const [field, preview] of [
+      ['commitPreview', { mode: 'select', plan: 'current-changes', files: [{ path: 'src/changed.js', unstaged: true }] }],
+      ['pushPreview', { plan: 'current-push', branch: tree.branch, remote: 'origin' }]
+    ]) {
+      ui[field].value = preview;
+      ui.stageFiles.value = ['src/changed.js'];
+      ui.chooseSource(source); await f.settle();
+      assert.equal(ui.source.value, source.ref);
+      assert.deepEqual(plain(ui[field].value), preview);
+      ui.openSource(); await f.settle();
+      ui.sourceKeydown({ key: 'Escape' });
+      assert.equal(ui.source.value, source.ref, 'Escape closes the source menu without clearing its selection');
+      assert.equal(ui.sourceOpen.value, false);
+      ui.plan.value = { plan: 'obsolete-merge-preview' };
+      ui.clearSource(); await f.settle();
+      assert.equal(ui.source.value, '');
+      assert.equal(ui.sourceOpen.value, false);
+      assert.equal(ui.plan.value, null);
+      assert.equal(ui.path.value, tree.path);
+      assert.equal(ui.commitMessage.value, message);
+      assert.deepEqual(plain(ui.stageFiles.value), ['src/changed.js']);
+      assert.deepEqual(plain(ui[field].value), preview);
+      ui[field].value = null;
+    }
+    assert.equal(ui.canCommitCurrent.value, true);
+    assert.equal(ui.currentCommitReason.value, '');
+    assert.deepEqual(f.calls, [], 'Changing source selection does not perform an API operation');
+  });
+  await check('source clear controls are accessible and every navigation lock blocks source edits', async f => {
+    const ui = f.ui, source = f.trees[2];
+    await ui.enterReview(f.trees[1]);
+    ui.chooseSource(source); await f.settle(); f.calls.length = 0;
+    const html = read('index.html'), start = html.indexOf('<div class="source-select"');
+    const render = f.vue.compile(html.slice(start, html.indexOf('</div><span class="direction-arrow"', start)), { decodeEntities: value => value });
+    const walk = value => Array.isArray(value) ? value.flatMap(walk) : value && typeof value === 'object' ? [value, ...walk(value.children)] : [];
+    const nodes = () => walk(render(f.vue.proxyRefs(ui), []));
+    const clear = () => nodes().find(node => node.type === 'button' && node.props?.['aria-label'] === '清除来源分支');
+    assert(clear(), 'A selected source has a named clear control');
+    assert(nodes().some(node => node.type === 'svg' && node.props?.['aria-hidden']), 'The source control uses a decorative SVG icon');
+    for (const flag of ['busy', 'batchRunning', 'resolving', 'serviceSubmitting', 'scheduleLocked']) {
+      const lock = value => {
+        if (flag === 'resolving') ui.state.value = { ...ui.state.value, resolution: value ? { status: 'running' } : null };
+        else ui[flag].value = value;
+      };
+      lock(true); await f.settle();
+      assert.equal(ui.navigationLocked.value, true, flag + ' activates the navigation lock');
+      assert.equal(clear().props.disabled, true, flag + ' disables clearing');
+      assert.equal(nodes().find(node => node.type === 'input').props.disabled, true, flag + ' disables the combobox');
+      ui.clearSource(); ui.chooseSource(f.trees[0]); ui.openSource();
+      ui.sourceKeydown({ key: 'ArrowDown', preventDefault() {} });
+      await f.settle();
+      assert.equal(ui.source.value, source.ref, flag + ' preserves source selection');
+      assert.equal(ui.sourceOpen.value, false, flag + ' prevents reopening the menu');
+      lock(false); await f.settle();
+    }
+    assert.equal(clear().props.disabled, false);
+    clear().props.onClick({}); await f.settle();
+    assert.equal(ui.source.value, '');
+    assert.equal(clear(), undefined, 'The clear control disappears after its selection is cleared');
+    assert.deepEqual(f.calls, []);
   });
   await check('current branch commit prefill follows the M-ID subject format and includes a description', async f => {
     const tree = f.trees[1];
@@ -533,14 +956,15 @@ async function unlinkFixture(f, count = 2) {
     assert.equal(f.ui.commitPreview.value.mode, 'worktree');
     assert.equal(f.calls.find(call => call.route === 'stage').data.files.length, 0);
   });
-  await check('master supports merge review and local commits while retaining same-name updates and push protection', async f => {
+  await check('master supports merge review, local commits and push with same-name updates', async f => {
     const ui = f.ui, tree = f.trees[0];
     await ui.enterReview(tree);
     assert.equal(ui.mergePane.value, 'review'); assert.equal(ui.path.value, tree.path);
     const buttonTemplate = read('index.html').match(/<button[^>]*class="branch-enter-review"[\s\S]*?<\/button>/)[0];
     const renderButton = f.vue.compile(buttonTemplate, { decodeEntities: value => value });
     assert.equal(renderButton(f.vue.proxyRefs({ ...ui, w: tree }), []).props.disabled, false);
-    assert.equal(ui.canPush.value, false);
+    assert.equal(ui.canPush.value, true);
+    assert(!read('index.html').includes('推送受限'));
     ui.state.value = { ...f.snapshot(tree), status: ' M common.txt' };
     assert.equal(ui.canCommitCurrent.value, true);
     ui.state.value = { ...f.snapshot(tree), operations: ['MERGE_HEAD'] };
@@ -560,15 +984,15 @@ async function unlinkFixture(f, count = 2) {
     assert.match(ui.message.value, /已更新 master/); assert.equal(ui.error.value, '');
     assert.equal(ui.mergePane.value, 'review'); assert.equal(ui.path.value, tree.path);
   });
-  await check('dirty master and a backend missing local-master update support stop before confirmation or mutation', async f => {
+  await check('dirty master stops before confirmation or mutation using current and legacy status fields', async f => {
     const ui = f.ui, tree = f.trees[0];
-    for (const [update_blocked, expected] of [
-      ['存在暂存、未暂存或未跟踪文件，请先自行处理。', /存在暂存/],
-      [undefined, /尚未加载本地 master 更新支持.*重启后台.*重新连接工作台/]
+    for (const status of [
+      { update_blocked: '存在暂存、未暂存或未跟踪文件，请先自行处理。' },
+      { update_blocked: undefined, blocked: '存在暂存、未暂存或未跟踪文件，请先自行处理。' }
     ]) {
-      f.snapshotOverrides = { update_blocked };
+      f.snapshotOverrides = status;
       await ui.updateBranch(tree);
-      assert.match(ui.error.value, expected); assert.equal(ui.confirmation.value, null);
+      assert.match(ui.error.value, /存在暂存/); assert.equal(ui.confirmation.value, null);
       assert.equal(ui.message.value, ui.error.value); assert.equal(ui.messageType.value, 'error');
       assert.equal(f.calls.filter(call => call.route === 'branch/update').length, 0);
     }

@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import zipfile
 
-VERSION = '2026.11.10.2'
+VERSION = '2026.11.27.3'
 PYTHON_ARCHIVE = 'python-3.14.10-embed-amd64.zip'
 PSUTIL_ARCHIVE = 'psutil-7.2.2-cp37-abi3-win_amd64.whl'
 EXPECTED = {
@@ -18,7 +18,8 @@ EXPECTED = {
 }
 MODULES = ('server.py', 'platform_config.py', 'platform_support.py', 'workbench_runtime.py',
            'worktree_services.py', 'backend_services.py', 'launch_codex.py', 'operation_history.py',
-           'conflict_resolver.py', 'development.py', 'feishu_project.py', 'batch_merge.py', 'test_platform_support.py')
+           'conflict_resolver.py', 'development.py', 'branch_testing.py', 'feishu_project.py', 'batch_merge.py',
+           'test_platform_support.py')
 WEB = ('index.html', 'app.js', 'style.css', 'schedule.js', 'batch.js', 'favicon.svg',
        'vendor/vue.global.prod.js', 'vendor/VUE-LICENSE')
 WINDOWS = ('Program.cs', 'BranchDesk.csproj', 'packages.lock.json', 'app.manifest', 'bridge.py',

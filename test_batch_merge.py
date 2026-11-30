@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+from threading import Barrier, Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -75,12 +76,23 @@ class BatchChecks(unittest.TestCase):
         remote_before = subprocess.check_output([test_server.GIT, '--git-dir', str(remote), 'show-ref'])
         plan = self.preview(['refs/remotes/origin/master'], ['refs/heads/target', 'refs/heads/pre'], 'sync')
         self.assertEqual(len(self.repo.worktrees()), 1, 'Preview must not create worktrees')
-        result = self.finish(plan)
+        merge = self.repo.merge
+        both_merging = Barrier(2, timeout=10)
+
+        def overlap(identifier):
+            both_merging.wait()
+            return merge(identifier)
+
+        with patch.object(self.repo, 'merge', side_effect=overlap):
+            result = self.finish(plan)
         self.assertEqual(result['status'], 'succeeded', result)
         self.assertEqual([r['target'] for r in result['rows']], ['target', 'pre'])
         self.assertTrue(Path(result['rows'][1]['path'], 'incoming.txt').is_file())
         self.assertEqual(self.fixture.cmd('rev-parse', 'master'), self.fixture.base)
         self.assertEqual(self.fixture.cmd('rev-parse', 'origin/master'), self.fixture.incoming)
+        self.assertEqual(subprocess.check_output([test_server.GIT, '--git-dir', str(remote), 'show-ref']), remote_before)
+        push = self.batch.preview_push(result['id'])
+        self.assertEqual([row['branch'] for row in push['rows']], ['target', 'pre'])
         self.assertEqual(subprocess.check_output([test_server.GIT, '--git-dir', str(remote), 'show-ref']), remote_before)
 
     def test_dirty_target_rejects_whole_preview_before_any_writes(self):
@@ -223,7 +235,7 @@ class BatchChecks(unittest.TestCase):
         self.assertEqual(self.fixture.cmd('log', '-1', '--format=%s'), 'external commit')
         self.assertFalse((self.fixture.path / 'incoming.txt').exists())
 
-    def test_master_batch_target_creates_local_commits_but_cannot_push(self):
+    def test_master_batch_target_creates_local_commits_and_same_name_push_preview(self):
         self.fixture.cmd('branch', 'master')
         plan = self.preview(targets=['refs/heads/master'])
         result = self.finish(plan)
@@ -234,8 +246,9 @@ class BatchChecks(unittest.TestCase):
         self.assertEqual(state['branch'], 'master')
         self.assertEqual(state['status'], '')
         self.assertEqual(self.fixture.cmd('rev-parse', 'target'), self.head)
-        with self.assertRaisesRegex(test_server.GuardError, '禁止推送 master'):
-            self.batch.preview_push(result['id'])
+        self.fixture.local_origin()
+        push = self.batch.preview_push(result['id'])
+        self.assertEqual([row['ref'] for row in push['rows']], ['refs/heads/master'])
 
     def test_invalid_selections_rejected(self):
         for data in [dict(mode='bad', sources=['refs/heads/incoming'], targets=['refs/heads/target']),
@@ -284,6 +297,161 @@ class ConflictBatchChecks(unittest.TestCase):
         self.assertTrue(f.cmd('ls-files', '-u'))
 
 
+    def sync_plan(self, peers):
+        f = self.fixture.fixture
+        targets = ['refs/heads/target']
+        for name, head in peers:
+            f.cmd('branch', name, head)
+            f.cmd('worktree', 'add', '--', str(Path(f.temp.name) / name), name)
+            targets.append('refs/heads/' + name)
+        return self.batch.preview(dict(mode='sync', sources=['refs/heads/incoming'], targets=targets))
+
+    def finish_sync(self, plan):
+        self.batch.start(plan['plan'], True)
+        self.batch.worker.join(timeout=45)
+        result = self.batch.status()
+        self.assertNotEqual(result['status'], 'running', result)
+        return result
+
+    def test_two_conflict_resolvers_can_run_together_before_commits(self):
+        f = self.fixture.fixture
+        plan = self.sync_plan([('peer', self.fixture.head)])
+        both_resolving = Barrier(2, timeout=10)
+        run = self.fixture.resolver._run
+
+        def resolve_together(*args):
+            both_resolving.wait()
+            return run(*args)
+
+        with patch.object(self.fixture.resolver, '_run', side_effect=resolve_together):
+            result = self.finish_sync(plan)
+        self.assertEqual(result['status'], 'succeeded', result)
+        for row in result['rows']:
+            self.assertEqual(row['resolution']['status'], 'succeeded')
+            self.assertEqual(f.cmd('show', row['target'] + ':common.txt'), 'target content\nsource content')
+        self.fixture.open_app.assert_not_called()
+
+    def test_failed_conflicts_leave_other_targets_and_selected_recovery_independent(self):
+        f = self.fixture.fixture
+        self.fixture.mode_file.write_text('blocked')
+        plan = self.sync_plan([('peer', self.fixture.head), ('clean', f.base)])
+        result = self.finish_sync(plan)
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertEqual([row['status'] for row in result['rows']], ['failed', 'failed', 'succeeded'])
+        with self.assertRaisesRegex(ValueError, '全部完成'):
+            self.batch.preview_push(result['id'])
+
+        (Path(result['rows'][1]['path']) / 'common.txt').write_text('resolved peer\n')
+        review = self.batch.preview_resume(result['id'], 1)
+        self.assertEqual((review['branch'], review['remaining']), ('peer', 1))
+        self.batch.resume(review['plan'])
+        self.batch.worker.join(timeout=45)
+        result = self.batch.status()
+        self.assertEqual([row['status'] for row in result['rows']], ['failed', 'succeeded', 'succeeded'], result)
+        self.assertTrue(result['rows'][0]['recoverable'])
+        self.assertEqual(f.cmd('show', 'peer:common.txt'), 'resolved peer')
+
+    def test_hook_rejection_starts_bounded_codex_repair_and_awaits_review(self):
+        f = self.fixture.fixture
+        plan = self.sync_plan([('clean', f.base)])
+        commit = f.repo.commit_merge
+
+        def reject_target(identifier):
+            branch = f.repo.commit_plans[identifier]['context']['state']['branch']
+            if branch == 'target':
+                raise ValueError('提交未完成，暂存内容已保留，请检查 hooks 输出后重新预览。\nfixture rejected')
+            return commit(identifier)
+
+        with patch.object(f.repo, 'commit_merge', side_effect=reject_target), \
+                patch.object(self.batch, '_start_repair', return_value=dict(status='succeeded')) as handoff:
+            result = self.finish_sync(plan)
+        self.assertEqual([row['status'] for row in result['rows']], ['failed', 'succeeded'], result)
+        self.assertEqual(result['rows'][0]['repair']['status'], 'succeeded')
+        self.assertEqual(f.cmd('rev-parse', 'target'), self.fixture.head)
+        self.assertEqual(f.repo.snapshot(f.target)['operations'], ['MERGE_HEAD'])
+        handoff.assert_called_once()
+        self.assertEqual(handoff.call_args.args[0]['index'], 0)
+
+    def test_cancel_drains_running_merges_before_committing_or_scheduling_next_target(self):
+        f = self.fixture.fixture
+        peers = [f'peer-{index}' for index in range(5)]
+        plan = self.sync_plan([(peer, f.base) for peer in peers])
+        initial = {ref: f.cmd('rev-parse', ref) for ref in ['target', *peers]}
+        all_merging = Barrier(5, timeout=10)
+        merge = f.repo.merge
+
+        def stop_after_group_started(identifier):
+            all_merging.wait()
+            self.batch.cancel(self.batch.status()['id'])
+            return merge(identifier)
+
+        with patch.object(f.repo, 'merge', side_effect=stop_after_group_started):
+            result = self.finish_sync(plan)
+        self.assertEqual(result['status'], 'stopped', result)
+        self.assertEqual([row['status'] for row in result['rows']], ['stopped'] * 5 + ['pending'], result)
+        self.assertEqual({ref: f.cmd('rev-parse', ref) for ref in initial}, initial)
+        self.assertTrue(f.repo.snapshot(f.target)['operations'])
+
+    def test_sync_refills_slot_while_an_earlier_codex_conflict_is_still_running(self):
+        f = self.fixture.fixture
+        peers = [f'peer-{index}' for index in range(5)]
+        plan = self.sync_plan([(peer, f.base) for peer in peers])
+        resume_conflict, last_started = Event(), Event()
+        resolver = self.fixture.resolver
+        run = resolver._run
+        merge = f.repo.merge
+
+        def pause_conflict(*args):
+            resume_conflict.wait(50)
+            return run(*args)
+
+        def observe_merge(identifier):
+            if Path(f.repo.plans[identifier]['path']).name == peers[-1]:
+                last_started.set()
+            return merge(identifier)
+
+        with patch.object(resolver, '_run', side_effect=pause_conflict), \
+                patch.object(f.repo, 'merge', side_effect=observe_merge):
+            self.batch.start(plan['plan'], True)
+            try:
+                self.assertTrue(last_started.wait(40), self.batch.status())
+                rows = self.batch.status()['rows']
+                self.assertEqual(rows[0]['status'], 'running')
+                self.assertTrue(any(row['status'] == 'succeeded' for row in rows[1:5]), rows)
+            finally:
+                resume_conflict.set()
+                self.batch.worker.join(timeout=55)
+        result = self.batch.status()
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.assertEqual(result['rows'][0]['resolution']['status'], 'succeeded')
+
+    def test_sync_conflict_rejects_an_unexpected_shared_ref_before_staging(self):
+        f = self.fixture.fixture
+        plan = self.sync_plan([])
+        resolver = self.fixture.resolver
+        run = resolver._run
+
+        def change_ref_before_staging(job, *args):
+            check_refs = job['check_refs']
+            calls = 0
+
+            def change_ref():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    f.cmd('tag', 'external-tag')
+                check_refs()
+
+            job['check_refs'] = change_ref
+            return run(job, *args)
+
+        with patch.object(resolver, '_run', side_effect=change_ref_before_staging):
+            result = self.finish_sync(plan)
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertIn('引用发生意外变化', result['rows'][0]['summary'])
+        self.assertTrue(f.cmd('ls-files', '-u'))
+
+
 class RequestChecks(unittest.TestCase):
     def handler(self, route, data):
         handler = test_server.RequestChecks().handler({'Host': '127.0.0.1:8123',
@@ -296,7 +464,7 @@ class RequestChecks(unittest.TestCase):
         return handler
 
     def test_batch_routes_remain_authenticated_and_mutations_are_locked(self):
-        for route, args, method in [('batch/preview', {'mode': 'sync'}, 'preview'),
+        for route, args, method in [('batch/preview', {'mode': 'sync', 'preparation': 'updated-targets'}, 'preview'),
                 ('batch/start', {'plan': 'reviewed', 'auto_commit': True}, 'start'),
                 ('batch/push/preview', {'id': 'job'}, 'preview_push'), ('batch/push', {'plan': 'reviewed'}, 'push'),
                 ('batch/status', {}, 'status'), ('batch/cancel', {'id': 'job'}, 'cancel')]:
@@ -310,7 +478,7 @@ class RequestChecks(unittest.TestCase):
             handler.headers['X-Session-Token'] = 'wrong'
             handler.do_POST()
             self.assertEqual(handler.reply.call_args.args[0], 400)
-        for route in ('merge', 'fetch', 'target', 'commit', 'commit/preview', 'push', 'push/preview', 'batch/push/preview', 'batch/push', 'development/start'):
+        for route in ('merge/prepare', 'merge', 'fetch', 'target', 'commit', 'commit/preview', 'push', 'push/preview', 'batch/push/preview', 'batch/push', 'development/start'):
             handler = self.handler(route, {})
             repo = Mock()
             repo.batch.guard.side_effect = ValueError('queue running')

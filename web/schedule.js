@@ -36,7 +36,7 @@ const SchedulePanel = {
     const draftFields = ['start', 'end', 'points', 'actual'];
     const localDrafts = ref({}), pendingDraft = ref(null), draftWarning = ref(''), draftSaved = ref(false);
     let draftStorageKey = '';
-    const busy = ref(false), error = ref(''), editor = ref(null), draft = ref({}), plan = ref(null);
+    const busy = ref(false), editor = ref(null), draft = ref({}), plan = ref(null);
     const development = ref({}), developmentReady = ref(false), developmentError = ref('');
     const links = ref({}), linksReady = ref(false), linksError = ref('');
     const moreId = ref('');
@@ -174,10 +174,13 @@ const SchedulePanel = {
     function selectMore(event) {
       if (event.target.closest('button:not(:disabled), a')) closeMore(true);
     }
+    function showError(message) {
+      if (!stopped) props.showMessage(message, 'error');
+    }
     async function run(action) {
       if (busy.value) return;
-      busy.value = true; error.value = '';
-      try { await action(); } catch (e) { error.value = e.message; }
+      busy.value = true;
+      try { await action(); } catch (e) { showError(e.message); }
       finally { busy.value = false; }
     }
     async function readSchedule() {
@@ -251,7 +254,7 @@ const SchedulePanel = {
       if (!linksReady.value) return '关联尚未读取成功';
       const ref = links.value[row.work_item_id]?.branch_ref;
       if (!ref) return '请先关联需求分支';
-      if (!ref.startsWith('refs/heads/') || ['refs/heads/master', 'refs/heads/pre'].includes(ref)) return '需关联可合入 pre 的本地需求分支';
+      if (!ref.startsWith('refs/heads/') || ref === 'refs/heads/pre') return '需关联可合入 pre 的本地需求分支';
       return '';
     };
     const selectableReleases = computed(() => releaseRows.value.filter(row => !releaseBranchIssue(row)));
@@ -284,7 +287,7 @@ const SchedulePanel = {
       if (!preset) return;
       releaseStart.value = preset.start; releaseEnd.value = preset.end;
       if (loadedReleaseRange.value?.start === preset.start && loadedReleaseRange.value?.end === preset.end) {
-        releaseFilter.value = preset.id; error.value = ''; return;
+        releaseFilter.value = preset.id; return;
       }
       return run(async () => {
         await readLinks();
@@ -302,7 +305,7 @@ const SchedulePanel = {
     }
     function mergeSelectedReleases() {
       if (releaseSelectionLocked.value || !selectedReleaseRows.value.length) return;
-      if (selectedReleaseBranches.value > 30) { error.value = '每批最多合并 30 个分支，请减少勾选后再试。'; return; }
+      if (selectedReleaseBranches.value > 30) { showError('每批最多合并 30 个分支，请减少勾选后再试。'); return; }
       const tasks = selectedReleaseRows.value.map(row => ({ work_item_id: row.work_item_id, ref: links.value[row.work_item_id].branch_ref }));
       return run(() => props.mergeRelease(tasks));
     }
@@ -313,7 +316,7 @@ const SchedulePanel = {
         await readLinks();
         if (!linksReady.value) return;
         linkRow.value = row; linkSearch.value = '';
-        linkBranches.value = overview.branches.filter(branch => branch.ref.startsWith('refs/heads/') && branch.branch !== 'master');
+        linkBranches.value = overview.branches.filter(branch => branch.ref.startsWith('refs/heads/'));
         linkExpected.value = links.value[row.work_item_id]?.branch_ref || '';
         const matches = linkBranches.value.filter(branch => branch.branch === 'M-' + row.work_item_id || branch.branch.startsWith('M-' + row.work_item_id + '-'));
         linkRef.value = linkExpected.value || (matches.length === 1 ? matches[0].ref : '');
@@ -373,6 +376,16 @@ const SchedulePanel = {
         document.getElementById('schedule-start')?.focus();
       }
     }
+    function completeNode(row) {
+      if (locked.value || editor.value || !data.value?.can_complete_node || !row.editable || row.passed) return;
+      return run(async () => {
+        const result = await props.api('schedule/complete-node', {
+          work_item_id: row.work_item_id, node_id: row.node_id, user_key: data.value.user.key
+        });
+        if (result.completed === true) row.passed = true;
+        props.showMessage(result.message);
+      });
+    }
     async function cancel() {
       if (busy.value) return;
       const current = editor.value;
@@ -415,7 +428,7 @@ const SchedulePanel = {
         editor.value = null;
         props.showMessage(result.message);
         try { await readSchedule(); }
-        catch (e) { error.value = '保存已回读核验，但列表刷新失败：' + e.message; }
+        catch (e) { showError('保存已回读核验，但列表刷新失败：' + e.message); }
       });
     }
     watch(draft, () => { plan.value = null; persistDraft(); }, { deep: true, flush: 'sync' });
@@ -435,9 +448,9 @@ const SchedulePanel = {
       releaseRows, releasePresets, releaseBranchIssue, selectableReleases, selectedReleaseRows, selectedReleaseBranches, allReleasesSelected,
       releaseRangePending, releaseSelectionLocked, refreshRelease, chooseReleasePreset, switchScheduleView, toggleAllReleases, mergeSelectedReleases,
       rowFilter, rowFilters, refreshedAt, loadedRange, localDrafts, pendingDraft, draftWarning, draftSaved, draftDirty, hasDraft, restoreDraft, discardDraft, requestLeave, moreId, moreToggled, selectMore,
-      rows, busy, error, editor, draft, plan, development, developmentReady, developmentError, developing,
+      rows, busy, editor, draft, plan, development, developmentReady, developmentError, developing,
       links, linksReady, linksError, readLinks, linkDialog, linkRow, linkRef, linkSearch, linkExpected, linkOptions, linkValid, locked, openLink, saveLink, openLinkedBranch,
-      startDevelopment, display, formatTotal, refresh, week, shiftWeek, edit, cancel, openItem, clear, preview, save };
+      startDevelopment, display, formatTotal, refresh, week, shiftWeek, edit, completeNode, cancel, openItem, clear, preview, save };
   },
   template: `
     <main class="schedule-page">
@@ -445,7 +458,6 @@ const SchedulePanel = {
         <div class="preview-heading"><h2 id="task-link-heading">关联需求分支</h2><button @click="linkDialog.close()" :disabled="busy">取消</button></div>
         <p v-if="linkRow" class="wrap">{{ linkRow.name }} <span class="hint">· {{ linkRow.work_item_id }}</span></p>
         <p class="hint">仅保存本机关联。选择分支后点击确认，不创建工作区或执行 Git 写入。</p>
-        <p v-if="error" class="notice danger" role="alert">{{ error }}</p>
         <label for="task-branch-search">查找本地分支</label><input id="task-branch-search" v-model="linkSearch" type="search" placeholder="搜索分支或目录" :disabled="busy" autofocus>
         <fieldset class="task-branch-options" :disabled="busy || locked"><legend class="sr-only">选择任务对应的分支</legend>
           <label v-for="branch in linkOptions" :key="branch.ref" class="batch-option" :class="{selected:linkRef===branch.ref}"><input type="radio" name="task-branch" :value="branch.ref" v-model="linkRef"><span>{{ branch.branch }}<small>{{ branch.path || '尚未创建工作区' }}</small></span></label>
@@ -455,7 +467,6 @@ const SchedulePanel = {
         <div class="page-actions"><button v-if="linkExpected" @click="saveLink(true)" :disabled="busy || locked">解除关联</button><button class="primary" @click="saveLink()" :disabled="busy || locked || !linkValid">确认关联</button></div>
       </dialog>
       <div class="schedule-heading"><div><h1>我的排期</h1><p class="muted">{{ data?.project || '飞书项目' }} · {{ data?.user?.name || '正在确认飞书身份…' }} · 北京时间</p></div><a v-if="data?.project_url" :href="data.project_url + '/overview'" target="_blank" rel="noopener noreferrer">打开飞书工作台 ↗</a></div>
-      <div v-if="error" class="notice danger" role="alert">{{ error }}</div>
       <div v-if="developmentError" class="notice warning" role="status">{{ developmentError }}</div>
       <div v-if="linksError" class="notice warning" role="status">{{ linksError }}</div>
       <p v-if="draftWarning" class="notice warning" role="status">{{ draftWarning }}</p>
@@ -511,6 +522,7 @@ const SchedulePanel = {
           <button v-if="links[row.work_item_id]?.branch_ref" @click="openLinkedBranch(row)" :disabled="busy || locked || !linksReady" :title="links[row.work_item_id].branch_ref.replace('refs/heads/', '')">进入分支</button>
           <div class="task-more"><button type="button" class="task-more-trigger" :id="'schedule-more-trigger-'+index" :aria-label="'更多操作：'+row.name" :aria-expanded="moreId==='schedule-more-'+index" :aria-controls="'schedule-more-'+index" :popovertarget="'schedule-more-'+index" :disabled="busy || locked">更多 <svg class="dropdown-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div :id="'schedule-more-'+index" class="task-more-content" popover="auto" role="group" :aria-labelledby="'schedule-more-trigger-'+index" @beforetoggle="moreToggled($event)" @click.capture="selectMore($event)">
             <button v-if="row.editable" @click="edit(row)" :disabled="busy || locked">{{ hasDraft(row) ? '填写 / 调整 · 有草稿' : '填写 / 调整' }}</button>
+            <button v-if="data?.can_complete_node && row.editable && !row.passed" type="button" @click="completeNode(row)" :disabled="busy || locked || !!editor" title="填写「无延期」、勾选子任务并完成开发节点，再完成符合条件的前端code review节点">一键完成</button>
             <button @click="openLink(row)" :disabled="busy || locked">{{ links[row.work_item_id]?.branch_ref ? '修改关联' : '关联分支' }}</button>
             <button v-if="row.developable!==false && development[row.work_item_id]?.url && development[row.work_item_id].status!=='running'" @click="startDevelopment(row,true)" :disabled="busy || locked || developing || !developmentReady" title="新建会话重新读取并生成计划，保留旧会话和已有代码">重新读取需求</button>
             <a v-if="development[row.work_item_id]?.previous_url" :href="development[row.work_item_id].previous_url">上次开发任务 ↗</a>

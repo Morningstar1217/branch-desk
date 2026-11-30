@@ -68,9 +68,10 @@ class DevelopmentLauncher:
                 return dict(previous_public)
             if any(job['public']['status'] == 'running' for job in self.jobs.values()):
                 raise ScheduleError('已有需求正在读取，请等待本轮完成后再启动其他需求。')
-            skill = Path.home() / '.agents/skills/lark-requirement-frontend-dev/SKILL.md'
-            if not skill.is_file():
-                raise ScheduleError('未找到 lark-requirement-frontend-dev skill，请先在 Codex 中安装此 skill。')
+            try:
+                skill = platform.local_skill('lark-requirement-frontend-dev')
+            except ValueError as exc:
+                raise ScheduleError(str(exc)) from exc
             executable = shutil.which('codex')
             if not executable:
                 raise ScheduleError('未找到 Codex CLI，请先安装并登录。')

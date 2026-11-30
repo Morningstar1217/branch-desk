@@ -174,7 +174,9 @@ fi''')
         with self.assertRaisesRegex(GuardError, '待提交合并'):
             self.repo.preview_commit(self.path)
 
-    def test_master_pending_merge_can_be_committed_locally(self):
+    def test_master_merge_commit_can_preview_same_name_push(self):
+        self.fixture.local_origin()
+        self.fixture.cmd('fetch', 'origin')
         self.fixture.cmd('checkout', '-b', 'master')
         self.fixture.cmd('merge', '--no-commit', '--no-ff', 'incoming')
         plan = self.repo.preview_commit(self.path)
@@ -184,8 +186,11 @@ fi''')
         self.assertEqual(result['state']['operations'], [])
         self.assertEqual(self.fixture.cmd('rev-list', '--parents', '-n', '1', 'HEAD').split()[1:],
                          [self.fixture.base, self.fixture.incoming])
-        with self.assertRaisesRegex(GuardError, '禁止推送 master'):
-            self.repo.preview_push(self.path)
+        push = self.repo.preview_push(self.path)
+        self.assertEqual(push['branch'], 'master')
+        self.assertEqual(push['ref'], 'refs/heads/master')
+        self.assertEqual(push['head'], result['sha'])
+        self.assertTrue(push['first'])
 
     def test_unresolved_conflict_is_rejected(self):
         f = self.fixture

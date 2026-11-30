@@ -1,6 +1,7 @@
 """Batch push checks use disposable local bare remotes, never business remotes."""
 from pathlib import Path
 import subprocess
+from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
@@ -65,6 +66,7 @@ class BatchPushChecks(unittest.TestCase):
 
     def test_sync_multiple_first_pushes_keep_same_name_upstreams_and_hooks(self):
         self.add_target('Release-Preview')
+        self.add_target('master')
         self.f.cmd('branch', '--unset-upstream', 'target')
         subprocess.check_call([test_push.GIT, '--git-dir', str(self.fixture.remote), 'update-ref', '-d', 'refs/heads/target'])
         hooks = Path(self.f.temp.name) / 'hooks'
@@ -74,18 +76,57 @@ class BatchPushChecks(unittest.TestCase):
         hook.write_text('#!/bin/sh\necho ran >> "' + str(marker) + '"\n')
         hook.chmod(0o755)
         self.f.cmd('config', 'core.hooksPath', str(hooks))
+        self.f.cmd('config', 'branch.autoSetupRebase', 'remote')
         self.completed()
         plan = self.batch.preview_push('completed-merge')
         self.assertTrue(all(r['first'] for r in plan['rows']))
         self.assertFalse(marker.exists())
         result = self.finish(plan)
         self.assertEqual(result['status'], 'succeeded', result)
-        self.assertEqual([r['branch'] for r in result['rows']], ['target', 'Release-Preview'])
-        self.assertEqual(marker.read_text().splitlines(), ['ran', 'ran'])
+        self.assertEqual([r['branch'] for r in result['rows']], ['target', 'Release-Preview', 'master'])
+        self.assertEqual(marker.read_text().splitlines(), ['ran', 'ran', 'ran'])
         for name, _ in self.paths:
             self.assertIn(self.fixture.head, self.remote_head(name))
             self.assertEqual(self.f.cmd('config', '--get', 'branch.' + name + '.remote'), 'origin')
             self.assertEqual(self.f.cmd('config', '--get', 'branch.' + name + '.merge'), 'refs/heads/' + name)
+            self.assertEqual(self.f.cmd('config', '--get', 'branch.' + name + '.rebase'), 'true')
+
+    def test_push_refills_five_slots_while_an_earlier_transfer_is_running(self):
+        for index in range(5):
+            self.add_target(f'peer-{index}')
+        self.completed()
+        preview = self.batch.preview_push('completed-merge')
+        self.assertEqual(preview['parallelism'], 5)
+        first_group = Barrier(5, timeout=25)
+        release_slow, sixth_started = Event(), Event()
+        git = test_push.server.git
+        targets = {str(Path(path).resolve()): branch for branch, path in self.paths}
+
+        def hold_push(path, *args, **options):
+            if args[0] == 'push':
+                target = targets[str(path)]
+                if target == 'peer-4':
+                    sixth_started.set()
+                else:
+                    first_group.wait()
+                if target == 'target':
+                    release_slow.wait(50)
+            return git(path, *args, **options)
+
+        with patch('server.git', side_effect=hold_push):
+            self.batch.push(preview['plan'])
+            try:
+                self.assertTrue(sixth_started.wait(35), self.batch.status())
+                rows = self.batch.status()['push']['rows']
+                self.assertEqual(rows[0]['status'], 'running')
+                self.assertTrue(any(row['status'] == 'succeeded' for row in rows[1:5]))
+            finally:
+                release_slow.set()
+                self.batch.worker.join(timeout=45)
+        result = self.batch.status()['push']
+        self.assertEqual(result['status'], 'succeeded', result)
+        for target, _ in self.paths:
+            self.assertIn(self.fixture.head, self.remote_head(target))
 
     def test_already_equal_is_skipped_without_git_push(self):
         self.repo.push(self.repo.preview_push(self.fixture.path)['plan'])
@@ -107,7 +148,8 @@ class BatchPushChecks(unittest.TestCase):
         hook.chmod(0o755)
         self.f.cmd('config', 'core.hooksPath', str(hooks))
         self.completed()
-        result = self.finish(self.batch.preview_push('completed-merge'))
+        with patch('batch_merge.PUSH_WORKERS', 1):
+            result = self.finish(self.batch.preview_push('completed-merge'))
         self.assertEqual(result['status'], 'failed', result)
         self.assertEqual([r['status'] for r in result['rows']], ['succeeded', 'failed', 'pending'])
         self.assertIn('fixture-rejected', result['summary'])
@@ -136,7 +178,7 @@ class BatchPushChecks(unittest.TestCase):
             result = push(identifier)
             self.f.cmd('config', 'core.hooksPath', '/unexpected-hooks')
             return result
-        with patch.object(self.repo, 'push', side_effect=push_then_change):
+        with patch('batch_merge.PUSH_WORKERS', 1), patch.object(self.repo, 'push', side_effect=push_then_change):
             result = self.finish(self.batch.preview_push('completed-merge'))
         self.assertEqual(result['status'], 'failed', result)
         self.assertIn('配置已变化', result['summary'])
@@ -151,10 +193,10 @@ class BatchPushChecks(unittest.TestCase):
             result = push(identifier)
             self.batch.cancel('completed-merge')
             return result
-        with patch.object(self.repo, 'push', side_effect=push_then_cancel):
+        with patch('batch_merge.PUSH_WORKERS', 1), patch.object(self.repo, 'push', side_effect=push_then_cancel):
             result = self.finish(self.batch.preview_push('completed-merge'))
         self.assertEqual(result['status'], 'stopped', result)
-        self.assertEqual([r['status'] for r in result['rows']], ['succeeded', 'stopped'])
+        self.assertEqual([r['status'] for r in result['rows']], ['succeeded', 'pending'])
         self.assertEqual(self.remote_head('later'), '')
 
     def test_changed_head_expiry_and_wrong_batch_are_rejected(self):

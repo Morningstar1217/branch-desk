@@ -145,7 +145,42 @@ class MergeChecks(unittest.TestCase):
         self.assertEqual(self.cmd("rev-parse", "HEAD"), head)
         self.resolver_start.assert_called_once()
 
-    def test_master_can_be_source_and_local_merge_target_but_cannot_push(self):
+    def test_preview_predicts_conflicts_without_changing_worktree_index_or_refs(self):
+        filename = '筛选\nwith spaces.txt'
+        self.cmd('checkout', 'incoming')
+        (self.path / filename).write_text('source\n')
+        self.commit('source conflict')
+        self.cmd('checkout', 'target')
+        (self.path / filename).write_text('target\n')
+        self.commit('target conflict')
+        before = self.repo.snapshot(self.target)
+        index = (self.path / '.git/index').read_bytes()
+        refs = self.cmd('for-each-ref', 'refs/heads/', 'refs/remotes/', 'refs/tags/')
+
+        preview = self.plan()
+
+        self.assertEqual(preview['preflight'], {'status': 'conflicts', 'files': [filename]})
+        self.assertEqual(self.repo.snapshot(self.target), before)
+        self.assertEqual((self.path / '.git/index').read_bytes(), index)
+        self.assertEqual(self.cmd('for-each-ref', 'refs/heads/', 'refs/remotes/', 'refs/tags/'), refs)
+        self.assertEqual((self.path / filename).read_text(), 'target\n')
+        self.resolver_start.assert_not_called()
+
+    def test_preview_reports_clean_and_unavailable_preflight_separately(self):
+        self.assertEqual(self.plan()['preflight'], {'status': 'clean', 'files': []})
+        from server import git as real_git
+
+        def unavailable(path, *args, **kwargs):
+            if 'merge-tree' in args:
+                raise GuardError('fixture unsupported command')
+            return real_git(path, *args, **kwargs)
+
+        with patch('server.git', side_effect=unavailable):
+            preview = self.plan()
+        self.assertEqual(preview['preflight']['status'], 'unavailable')
+        self.assertIn(preview['plan'], self.repo.plans)
+
+    def test_master_can_be_source_and_local_merge_target_with_pending_merge_push_blocked(self):
         self.cmd("branch", "master", "incoming")
         self.assertEqual(self.plan("refs/heads/master")["count"], 1)
         self.cmd("branch", "-D", "master")
@@ -155,7 +190,7 @@ class MergeChecks(unittest.TestCase):
         self.assertEqual(result["state"]["branch"], "master")
         self.assertEqual(self.cmd("rev-parse", "HEAD"), self.base)
         self.assertEqual(self.cmd("show", ":incoming.txt"), "incoming")
-        with self.assertRaisesRegex(GuardError, "禁止推送 master"):
+        with self.assertRaisesRegex(GuardError, "正在进行 Git 操作.*MERGE_HEAD"):
             self.repo.preview_push(self.target)
 
     def test_codex_conversation_uses_registered_worktree_and_fixed_prefill(self):
@@ -242,6 +277,25 @@ class MergeChecks(unittest.TestCase):
         self.cmd("update-ref", "refs/remotes/origin/target", self.base)
         self.cmd("branch", "--set-upstream-to=origin/target", "target")
         self.assertEqual(self.repo.snapshot(self.target)["blocked"], "")
+
+    def test_merge_allows_edits_to_a_tracked_file_in_a_subdirectory(self):
+        nested = self.path / "src" / "dashboard.js"
+        nested.parent.mkdir()
+        nested.write_text("base\n")
+        self.commit("track nested file")
+        original_head = self.cmd("rev-parse", "HEAD")
+        self.cmd("checkout", "-b", "nested-incoming")
+        nested.write_text("updated\n")
+        self.commit("update nested file")
+        self.cmd("checkout", "target")
+
+        plan = self.repo.preview(self.target, "refs/heads/nested-incoming")
+        result = self.repo.merge(plan["plan"])
+
+        self.assertEqual(result["kind"], "pending")
+        self.assertEqual(self.cmd("rev-parse", "HEAD"), original_head)
+        self.assertEqual(self.cmd("diff", "--cached", "--name-only"), "src/dashboard.js")
+        self.assertEqual(nested.read_text(), "updated\n")
 
     def test_ignored_file_is_not_overwritten(self):
         self.cmd("checkout", "incoming")
@@ -535,6 +589,43 @@ class RequestChecks(unittest.TestCase):
         handler.headers = headers
         handler.server = SimpleNamespace(server_port=8123, token="test-token")
         return handler
+
+    def branch_testing_handler(self, route, data):
+        handler = self.handler({'Host': '127.0.0.1:8123', 'X-Session-Token': 'test-token', 'Content-Type': 'application/json'})
+        body = json.dumps(data).encode()
+        handler.headers['Content-Length'] = str(len(body))
+        handler.rfile, handler.path = io.BytesIO(body), '/api/' + route
+        handler.server.repo = SimpleNamespace(batch=SimpleNamespace(guard=Mock()))
+        handler.server.testing = SimpleNamespace(start=Mock(return_value={'status': 'running'}), status=Mock(return_value={}), guard=Mock())
+        handler.server.development = SimpleNamespace(status=lambda: {})
+        handler.reply = Mock()
+        return handler
+
+    def test_branch_testing_route_dispatches_and_services_status_includes_jobs(self):
+        payload = {'path': '/fixture/worktree', 'branch': 'M-1-需求'}
+        handler = self.branch_testing_handler('testing/start', payload)
+        handler.do_POST()
+        handler.server.testing.start.assert_called_once_with(payload)
+        handler.reply.assert_called_once_with(200, {'status': 'running'})
+        handler = self.branch_testing_handler('services/status', {})
+        handler.server.services = SimpleNamespace(status=Mock(return_value={'items': {}}))
+        handler.server.testing.status.return_value = {'/fixture': {'status': 'running'}}
+        handler.do_POST()
+        handler.reply.assert_called_once_with(200, {'items': {}, 'testing': {'/fixture': {'status': 'running'}}})
+        handler.server.testing.guard.assert_not_called()
+
+    def test_branch_testing_guard_rejects_mutation_and_conflicting_development(self):
+        for route in ('services/stop', 'branch/update', 'runtime/restart', 'projects/update'):
+            with self.subTest(route=route):
+                handler = self.branch_testing_handler(route, {})
+                handler.server.testing.guard.side_effect = ValueError('测试任务仍在运行')
+                handler.do_POST()
+                handler.reply.assert_called_once_with(400, {'error': '测试任务仍在运行'})
+        handler = self.branch_testing_handler('testing/start', {'path': '/fixture', 'branch': 'task'})
+        handler.server.development.status = lambda: {'task': {'status': 'running'}}
+        handler.do_POST()
+        handler.server.testing.start.assert_not_called()
+        self.assertEqual(handler.reply.call_args.args[0], 400)
 
     def test_host_origin_and_fetch_site_are_checked(self):
         self.handler({"Host": "127.0.0.1:8123", "Origin": "http://127.0.0.1:8123"}).headers_ok()

@@ -26,7 +26,7 @@ const scheduleRows = [{ work_item_id: '900', node_id: 'front', node_name: '前�
   url: 'https://project.feishu.cn/platform/story/detail/900', editable: true }];
 
 function fixture(now = '2026-10-26T16:30:00Z') {
-  const mounted = [], unmounted = [], calls = [], merges = [], events = [];
+  const mounted = [], unmounted = [], calls = [], merges = [], events = [], messages = [];
   const state = { rows: plain(releaseRows), scheduleRows: plain(scheduleRows), links: plain(links), failLinks: false, failRelease: false, failMerge: false, holdRelease: null };
   const timers = new Map(), storage = new Map();
   let timerId = 0;
@@ -44,6 +44,7 @@ function fixture(now = '2026-10-26T16:30:00Z') {
   vm.runInContext(source + '\nthis.component = SchedulePanel;', context);
   const props = Vue.reactive({ locked: false, workspaceKey: '/fixture', nodeName: '前端开发', focusTask: null,
     confirmAction: async () => true,
+    showMessage: (message, type = 'success') => messages.push({ message, type }),
     mergeRelease: async tasks => {
       if (state.failMerge) throw Error('分支关联已经变化');
       merges.push(plain(tasks));
@@ -55,7 +56,9 @@ function fixture(now = '2026-10-26T16:30:00Z') {
         case 'task-links':
           if (state.failLinks) throw Error('关联读取失败');
           return { items: plain(state.links), warning: '' };
-        case 'schedule/overview': return { user: { key: 'me', name: '本人' }, project: '平台事业部', rows: plain(state.scheduleRows), total_points: 0 };
+        case 'schedule/overview': return { user: { key: 'me', name: '本人' }, project: '平台事业部', rows: plain(state.scheduleRows),
+          total_points: 0, can_complete_node: true };
+        case 'schedule/complete-node': return { completed: true, message: '已完成「前端开发」节点' };
         case 'schedule/releases': return { items: Object.fromEntries(payload.work_item_ids.map(id => [id, { status: 'unassigned', versions: [] }])) };
         case 'schedule/release-overview':
           if (state.failRelease) throw Error('上线日期未完整读取');
@@ -69,7 +72,7 @@ function fixture(now = '2026-10-26T16:30:00Z') {
   });
   const scope = Vue.effectScope();
   const ui = scope.run(() => context.component.setup(props, { emit: (...event) => events.push(event) }));
-  return { ui, props, state, calls, merges, events, component: context.component, setNow(value) { now = value; },
+  return { ui, props, state, calls, merges, events, messages, component: context.component, setNow(value) { now = value; },
     async mount() { for (const fn of mounted) await fn(); await Vue.nextTick(); },
     close() { for (const fn of unmounted) fn(); scope.stop(); },
   };
@@ -87,6 +90,37 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     const html = fs.readFileSync(path.join(__dirname, 'web/index.html'), 'utf8');
     Vue.compile(html.slice(html.indexOf('<div id="app"'), html.indexOf('<noscript>')), { decodeEntities: text => text, onError: error => errors.push(error.message) });
     assert.deepEqual(errors, []);
+  }));
+
+  await check('one-click completion sends only the selected node and blocks a duplicate click', () => withFixture(async f => {
+    await f.mount();
+    const row = f.ui.rows.value[0];
+    const pending = f.ui.completeNode(row);
+    assert.equal(f.ui.busy.value, true);
+    await f.ui.completeNode(row);
+    await pending;
+    assert.deepEqual(f.calls.filter(call => call.route === 'schedule/complete-node'), [{
+      route: 'schedule/complete-node', payload: { work_item_id: '900', node_id: 'front', user_key: 'me' },
+    }]);
+    assert.deepEqual(f.messages, [{ message: '已完成「前端开发」节点', type: 'success' }]);
+    assert.equal(row.passed, true);
+    assert.equal(f.ui.busy.value, false);
+  }));
+
+  await check('one-click completion failures show a popup without an inline error or a completed row', () => withFixture(async f => {
+    await f.mount();
+    const api = f.props.api;
+    const message = '飞书回读未确认「无延期」，尚未开始勾选子任务。请打开飞书核对。';
+    f.props.api = async (route, payload) => {
+      if (route === 'schedule/complete-node') throw Error(message);
+      return api(route, payload);
+    };
+    const row = f.ui.rows.value[0];
+    await f.ui.completeNode(row);
+    assert.deepEqual(f.messages, [{ message, type: 'error' }]);
+    assert.doesNotMatch(f.component.template, /\{\{\s*error\s*\}\}/);
+    assert.equal(row.passed, false);
+    assert.equal(f.ui.busy.value, false);
   }));
 
   await check('Beijing week boundaries across month/year and Sunday midnight', async () => {
@@ -156,12 +190,12 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     assert.equal(f.ui.releaseStart.value, '2026-10-26');
   }));
 
-  await check('selection excludes unlinked/master/pre/remote and resets after search, date or link changes', () => withFixture(async f => {
+  await check('selection includes master, excludes unlinked/pre/remote and resets after search, date or link changes', () => withFixture(async f => {
     await f.ui.switchScheduleView('release');
-    assert.deepEqual(ids(f.ui.selectableReleases.value), ['101', '102', '107']);
-    for (const id of ['103', '104', '105', '106']) assert(f.ui.releaseBranchIssue(f.ui.releaseRows.value.find(row => row.work_item_id === id)));
+    assert.deepEqual(ids(f.ui.selectableReleases.value), ['101', '102', '105', '107']);
+    for (const id of ['103', '104', '106']) assert(f.ui.releaseBranchIssue(f.ui.releaseRows.value.find(row => row.work_item_id === id)));
     f.ui.toggleAllReleases(); assert.equal(f.ui.allReleasesSelected.value, true);
-    assert.equal(f.ui.selectedReleaseBranches.value, 2);
+    assert.equal(f.ui.selectedReleaseBranches.value, 3);
     f.ui.releaseSearch.value = '往周';
     assert.deepEqual(ids(f.ui.releaseRows.value), ['101']); assert.deepEqual(plain(f.ui.selectedReleases.value), []);
     f.ui.toggleAllReleases(); f.ui.releaseSearch.value = 'v3';
@@ -173,14 +207,15 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     assert.deepEqual(plain(f.ui.selectedReleases.value), []);
   }));
 
-  await check('merge callback receives selected requirements with shared branches and errors stay visible', () => withFixture(async f => {
+  await check('merge callback receives selected requirements with shared branches and reports popup errors', () => withFixture(async f => {
     await f.ui.switchScheduleView('release'); f.ui.toggleAllReleases();
     await f.ui.mergeSelectedReleases();
     assert.deepEqual(f.merges, [[{ work_item_id: '101', ref: 'refs/heads/M-shared' },
-      { work_item_id: '102', ref: 'refs/heads/M-second' }, { work_item_id: '107', ref: 'refs/heads/M-shared' }]]);
-    assert.equal(f.ui.selectedReleaseBranches.value, 2);
+      { work_item_id: '102', ref: 'refs/heads/M-second' }, { work_item_id: '105', ref: 'refs/heads/master' },
+      { work_item_id: '107', ref: 'refs/heads/M-shared' }]]);
+    assert.equal(f.ui.selectedReleaseBranches.value, 3);
     f.state.failMerge = true; await f.ui.mergeSelectedReleases();
-    assert.match(f.ui.error.value, /分支关联已经变化/);
+    assert.deepEqual(f.messages, [{ message: '分支关联已经变化', type: 'error' }]);
     assert.equal(f.ui.busy.value, false);
     assert(f.calls.every(call => ['task-links', 'schedule/release-overview'].includes(call.route)));
   }));
@@ -190,7 +225,8 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     f.state.links = Object.fromEntries(f.state.rows.map(row => [row.work_item_id, branch('refs/heads/M-' + row.work_item_id)]));
     await f.ui.switchScheduleView('release'); f.ui.toggleAllReleases();
     assert.equal(f.ui.selectedReleaseBranches.value, 31);
-    await f.ui.mergeSelectedReleases(); assert.equal(f.merges.length, 0); assert.match(f.ui.error.value, /30/);
+    await f.ui.mergeSelectedReleases(); assert.equal(f.merges.length, 0);
+    assert.deepEqual(f.messages, [{ message: '每批最多合并 30 个分支，请减少勾选后再试。', type: 'error' }]);
     f.ui.links.value = { ...f.ui.links.value, '1030': branch('refs/heads/M-1000') };
     f.ui.toggleAllReleases(); assert.equal(f.ui.selectedReleaseBranches.value, 30);
     await f.ui.mergeSelectedReleases(); assert.equal(f.merges[0].length, 31);
@@ -198,13 +234,14 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
 
   await check('failed query is not an empty result and failed links prevent selection', () => withFixture(async f => {
     f.state.failRelease = true; await f.ui.switchScheduleView('release');
-    assert.equal(f.ui.releaseData.value, null); assert.match(f.ui.error.value, /未完整读取/);
+    assert.equal(f.ui.releaseData.value, null);
+    assert.deepEqual(f.messages.at(-1), { message: '上线日期未完整读取', type: 'error' });
     assert.deepEqual(plain(f.ui.releasePresets.value.map(item => item.count)), ['—', '—', '—']);
     f.state.failRelease = false; await f.ui.refreshRelease();
     const prior = f.ui.releaseData.value, priorRange = plain(f.ui.loadedReleaseRange.value);
     f.state.failRelease = true; f.ui.releaseStart.value = '2026-10-30'; await f.ui.refreshRelease();
     assert.equal(f.ui.releaseData.value, prior); assert.deepEqual(plain(f.ui.loadedReleaseRange.value), priorRange);
-    assert.match(f.ui.error.value, /未完整读取/);
+    assert.deepEqual(f.messages, Array.from({ length: 2 }, () => ({ message: '上线日期未完整读取', type: 'error' })));
     f.state.failRelease = false; f.state.failLinks = true;
     f.ui.releaseStart.value = '2026-10-26'; await f.ui.refreshRelease();
     assert.equal(f.ui.linksReady.value, false); assert.match(f.ui.linksError.value, /读取失败/);

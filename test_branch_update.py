@@ -1,4 +1,4 @@
-"""Fast-forward update checks use disposable repositories and local bare origins."""
+"""Branch update checks use disposable repositories and local bare origins."""
 import io
 import json
 import os
@@ -85,14 +85,65 @@ class BranchUpdateChecks(unittest.TestCase):
         self.assertEqual(self.repo.snapshot(self.target), before)
         self.assertEqual((self.path / 'keep.txt').read_text(), 'other worktree edits')
 
-    def test_divergence_preserves_both_histories_and_worktree(self):
+    def test_divergence_preserves_both_histories_and_starts_codex_review(self):
         (self.path / 'local.txt').write_text('local history')
         self.commit('local change')
         before = self.repo.snapshot(self.target)
-        with self.assertRaisesRegex(GuardError, '分叉'):
+        with patch('server.shutil.which', return_value='/fixture/codex'):
+            result = self.update(head=before['head'])
+        self.assertEqual((result['status'], result['kind']), ('codex', 'pending'))
+        self.assertEqual(result['state']['head'], before['head'])
+        self.assertEqual(result['state']['operations'], ['MERGE_HEAD'])
+        self.assertEqual(self.cmd('rev-parse', 'MERGE_HEAD'), self.incoming)
+        self.assertEqual((self.path / 'local.txt').read_text(), 'local history')
+        self.assertEqual((self.path / 'incoming.txt').read_text(), 'incoming\n')
+        args, options = self.resolver_start.call_args
+        self.assertEqual(args[0], self.target)
+        self.assertEqual(args[1]['conflicts'], [])
+        self.assertEqual(options['update'], dict(ref='refs/remotes/origin/target', sha=self.incoming))
+        self.assertEqual(self.remote_command('rev-parse', 'target'), self.incoming)
+
+    def test_divergence_without_codex_preserves_worktree_and_head(self):
+        (self.path / 'local.txt').write_text('local history')
+        self.commit('local change')
+        before = self.repo.snapshot(self.target)
+        with patch('server.shutil.which', return_value=None), self.assertRaisesRegex(GuardError, 'Codex CLI'):
             self.update(head=before['head'])
         self.assertEqual(self.repo.snapshot(self.target), before)
-        self.assertEqual(self.remote_command('rev-parse', 'target'), self.incoming)
+        self.resolver_start.assert_not_called()
+
+    def test_divergence_checks_ignored_collisions_and_configuration_again_before_merge(self):
+        self.cmd('checkout', 'incoming')
+        (self.path / 'config.secret').write_text('remote configuration')
+        self.cmd('add', '-f', 'config.secret')
+        self.cmd('commit', '-m', 'track configuration')
+        incoming = self.cmd('rev-parse', 'HEAD')
+        self.cmd('push', 'origin', incoming + ':refs/heads/target')
+        self.cmd('checkout', 'target')
+        (self.path / 'local.txt').write_text('local history')
+        self.commit('local change')
+        head = self.cmd('rev-parse', 'HEAD')
+        (self.path / 'config.secret').write_text('local configuration')
+        with patch('server.shutil.which', return_value='/fixture/codex'), self.assertRaisesRegex(GuardError, '忽略路径'):
+            self.update(head=head)
+        self.assertEqual((self.path / 'config.secret').read_text(), 'local configuration')
+        self.assertEqual(self.cmd('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.repo.snapshot(self.target)['operations'], [])
+        self.resolver_start.assert_not_called()
+        (self.path / 'config.secret').unlink()
+        preview = self.repo.preview
+
+        def changed_configuration(*args):
+            result = preview(*args)
+            self.cmd('config', 'user.name', 'another client')
+            return result
+
+        with patch('server.shutil.which', return_value='/fixture/codex'), \
+                patch.object(self.repo, 'preview', side_effect=changed_configuration), \
+                self.assertRaisesRegex(GuardError, '已变化'):
+            self.update(head=head)
+        self.assertEqual(self.cmd('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.repo.snapshot(self.target)['operations'], [])
 
     def test_confirmation_expected_branch_head_and_registered_path_are_required(self):
         for values in ({'confirmed': False}, {'confirmed': 1}, {'branch': 'incoming'}, {'head': self.incoming},
@@ -133,7 +184,7 @@ class BranchUpdateChecks(unittest.TestCase):
         with self.assertRaisesRegex(GuardError, '分离'):
             self.update()
 
-    def test_master_fast_forward_allows_local_review_and_keeps_push_blocked(self):
+    def test_master_fast_forward_allows_local_review_and_same_name_push_preview(self):
         self.cmd('checkout', '-b', 'master')
         self.cmd('update-ref', 'refs/remotes/origin/master', self.base)
         self.cmd('branch', '--set-upstream-to=origin/master', 'master')
@@ -157,7 +208,7 @@ class BranchUpdateChecks(unittest.TestCase):
         self.assertEqual(self.repo.prepare_target('refs/heads/master')['branch'], 'master')
         with self.assertRaisesRegex(GuardError, '暂存区没有可提交'):
             self.repo.preview_commit(self.target, 'fix: local master commit', mode='worktree')
-        with self.assertRaisesRegex(GuardError, 'master'):
+        with self.assertRaisesRegex(GuardError, '无需推送'):
             self.repo.preview_push(self.target)
         self.assertEqual(self.remote_command('show-ref'), before_remote)
 

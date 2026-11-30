@@ -22,6 +22,9 @@ PROJECT_NAME = '平台事业部'
 SHANGHAI = timezone(timedelta(hours=8))
 FIELDS = ('start', 'end', 'points', 'actual')
 LABELS = dict(start='开始日期', end='结束日期', points='估分', actual='实际工时')
+DELAY_FIELD = '前端延期原因'
+NO_DELAY = '无延期'
+CODE_REVIEW_NODE = '前端code review'
 
 
 class ScheduleError(Exception):
@@ -129,7 +132,7 @@ class MCPClient:
                         return json.loads(text)
                     except ValueError:
                         continue
-                if name == 'update_node':
+                if name in ('update_field', 'update_node', 'update_node_subtask', 'transition_node'):
                     return None  # The write is verified by a separate read, not a success string.
                 raise ScheduleError('飞书项目返回格式发生变化，请打开原工作台核对。')
             except ScheduleError:
@@ -229,6 +232,7 @@ class FeishuProject:
                     self.config.get('project_url') != f'https://project.feishu.cn/{self.config["space_alias"]}'):
                 raise ScheduleError('飞书关联配置不完整或含非法查询字符，请重新关联空间。')
         self.plans = {}
+        self.completion_lock = threading.Lock()
 
     @property
     def space_id(self):
@@ -441,7 +445,7 @@ class FeishuProject:
                 url=self.project_url()))
         return dict(user=user, project=self.config['space_name'], project_url=self.config['project_url'],
                     space_id=self.space_id, work_item_type=self.config['work_item_type'], node_name=self.config['node_name'], rows=rows,
-                    total_points=person.get('total_score'))
+                    total_points=person.get('total_score'), can_complete_node=True)
 
     @staticmethod
     def mql_values(entry):
@@ -588,11 +592,11 @@ class FeishuProject:
                     item.update(date=release_date, status='ready' if release_date else 'undated')
         return dict(items=items)
 
-    def nodes(self, identifier, space_id=None):
+    def nodes(self, identifier, space_id=None, *, need_sub_task=False):
         nodes, page = [], 1
         while True:
             raw = self.client.call('get_node_detail', dict(project_key=space_id or self.space_id, work_item_id=identifier,
-                                   node_id_list=['_all'], need_sub_task=False, page_num=page))
+                                   node_id_list=['_all'], need_sub_task=need_sub_task, page_num=page))
             if not isinstance(raw.get('list'), list):
                 raise ScheduleError('节点列表不完整，请重新读取。')
             nodes.extend(raw['list'])
@@ -613,17 +617,20 @@ class FeishuProject:
                 raise ScheduleError('节点数量过多，请打开原工作台操作。')
         return nodes
 
+    def find_node(self, identifier, node_id, *, need_sub_task=False):
+        nodes = self.nodes(identifier, need_sub_task=need_sub_task)
+        matched = [n for n in nodes if node_id in (n['basic'].get('node_key'), n['basic'].get('node_uuid'))]
+        if len(matched) != 1:
+            raise ScheduleError('节点已变化或无法唯一匹配，请刷新列表。')
+        return matched[0]
+
     def context(self, data):
         identifier = self.identifier(data.get('work_item_id'))
         node_id = data.get('node_id')
         if not isinstance(node_id, str) or not node_id or len(node_id) > 200:
             raise ScheduleError('请从列表选择有效的节点。')
         user = self.user()
-        nodes = self.nodes(identifier)
-        matched = [n for n in nodes if node_id in (n['basic'].get('node_key'), n['basic'].get('node_uuid'))]
-        if len(matched) != 1:
-            raise ScheduleError('节点已变化或无法唯一匹配，请刷新列表。')
-        node = matched[0]
+        node = self.find_node(identifier, node_id)
         owners = [str(o['user_key']) for o in node.get('assignees', {}).get('owners', [])]
         if user['key'] not in owners:
             raise ScheduleError('仅允许编辑当前飞书用户本人负责节点的个人排期。')
@@ -676,6 +683,164 @@ class FeishuProject:
             raise ScheduleError('未能获取正式需求名称，未启动开发任务。')
         return dict(work_item_id=identifier, title=title,
                     url=self.project_url(self.config['work_item_api'], identifier))
+
+    def completion_state(self, node, user):
+        basic = node.get('basic') or {}
+        if basic.get('name') != self.config['node_name']:
+            raise ScheduleError('节点与当前排期不一致，请刷新排期。')
+        if basic.get('status') not in ('doing', 'finished'):
+            raise ScheduleError('仅可对进行中的节点使用一键完成。')
+        owners = (node.get('assignees') or {}).get('owners') or []
+        if not any(str(owner.get('user_key')) == user['key'] for owner in owners):
+            raise ScheduleError('仅可对当前飞书用户本人负责的节点使用一键完成。')
+        fields = [field for field in node.get('form_items') or []
+                  if field.get('form_item_type') == 'field' and field.get('field_name') == DELAY_FIELD]
+        if len(fields) != 1 or fields[0].get('field_type') != 'select' or not fields[0].get('field_key'):
+            raise ScheduleError('此节点没有可识别的「前端延期原因」选项，请在飞书核对。')
+        tasks = node.get('sub_tasks')
+        if not isinstance(tasks, list):
+            raise ScheduleError('飞书子任务列表缺失，请在飞书核对。')
+        states = {}
+        for task in tasks:
+            identifier, finished = task.get('sub_task_id'), task.get('is_finished')
+            if type(finished) is not bool or self.identifier(identifier) in states:
+                raise ScheduleError('飞书子任务状态缺失或重复，请在飞书核对。')
+            states[identifier] = finished
+        return fields[0], states
+
+    def complete_node(self, data):
+        identifier = self.identifier(data.get('work_item_id'))
+        node_id = data.get('node_id')
+        if not isinstance(node_id, str) or not node_id or len(node_id) > 200 or node_id == '_all':
+            raise ScheduleError('请从列表选择有效的节点。')
+        with self.completion_lock:
+            user = self.user()
+            if user['key'] != data.get('user_key'):
+                raise ScheduleError('飞书身份已变化，请刷新排期。')
+            kind = self.workitem(data).get('work_item_type', {}).get('key')
+            if kind != self.config['work_item_type']:
+                raise ScheduleError('该工作项不属于当前配置的需求类型。')
+            node = self.find_node(identifier, node_id, need_sub_task=True)
+            target = dict(project_key=self.space_id, work_item_id=identifier, node_id=node['basic']['node_key'])
+            field, tasks = self.completion_state(node, user)
+            if node['basic']['status'] == 'finished':
+                return self.complete_review_and_report(identifier, user, already_finished=True)
+            field_key = field['field_key']
+            config = self.client.call('list_workitem_field_config', dict(project_key=self.space_id,
+                                      work_item_type=kind, field_keys=[field_key], page_num=1))
+            if (config.get('pagination') or {}).get('has_more'):
+                raise ScheduleError('延期原因选项未完整读取，请在飞书核对。')
+            options = [option.get('option_id') for item in self._rows(config, 'list')
+                       if item.get('field_key') == field_key and item.get('field_type') == 'select'
+                       for option in item.get('option') or [] if option.get('option_name') == NO_DELAY]
+            if len(options) != 1 or not isinstance(options[0], str) or not options[0]:
+                raise ScheduleError('无法确认「无延期」选项，请在飞书核对。')
+            option_id = options[0]
+            if field.get('value') != option_id:
+                try:
+                    # The node form shows a work-item field, which is saved through update_field.
+                    self.client.call('update_field', dict(project_key=self.space_id, work_item_id=identifier,
+                                                          fields=[dict(field_key=field_key, field_value=option_id)]))
+                    node = self.find_node(identifier, target['node_id'], need_sub_task=True)
+                    field, tasks = self.completion_state(node, user)
+                except ScheduleError:
+                    raise ScheduleError('「无延期」写入结果未确认，尚未开始勾选子任务。请打开飞书核对。') from None
+                if field.get('field_key') != field_key or field.get('value') != option_id:
+                    raise ScheduleError('飞书回读未确认「无延期」，尚未开始勾选子任务。请打开飞书核对。')
+
+            pending = [task_id for task_id, finished in tasks.items() if not finished]
+            original_task_ids = set(tasks)
+            if pending and node['basic']['status'] == 'doing':
+                try:
+                    for task_id in pending:
+                        self.client.call('update_node_subtask', dict(target, task_id=task_id, action='confirm'))
+                except ScheduleError:
+                    # A write might have succeeded before a connection error. Read back without repeating it.
+                    pass
+                try:
+                    node = self.find_node(identifier, target['node_id'], need_sub_task=True)
+                    field, tasks = self.completion_state(node, user)
+                except ScheduleError:
+                    raise ScheduleError('子任务操作结果未确认，请打开飞书核对。') from None
+            count = sum(tasks.values())
+            if field.get('field_key') != field_key or field.get('value') != option_id:
+                raise ScheduleError(f'子任务已完成 {count}/{len(tasks)}，延期原因回读有变化，请打开飞书核对。')
+            if original_task_ids - tasks.keys():
+                raise ScheduleError('已填写「无延期」，子任务列表已变化，请打开飞书核对。')
+            if count != len(tasks):
+                raise ScheduleError(f'已填写「无延期」，子任务已完成 {count}/{len(tasks)}，请打开飞书核对。')
+            if node['basic']['status'] == 'doing':
+                self.transition_completed_node(target, node)
+            return self.complete_review_and_report(identifier, user)
+
+    def complete_review_and_report(self, identifier, user, *, already_finished=False):
+        name = self.config['node_name']
+        try:
+            review_completed = self.complete_code_review(identifier, user)
+        except ScheduleError as error:
+            raise ScheduleError(f'「{name}」已完成，未能确认「{CODE_REVIEW_NODE}」完成：{error}') from None
+        if review_completed:
+            return dict(completed=True, message=f'已从飞书确认「{name}」和「{CODE_REVIEW_NODE}」节点均已完成。')
+        message = '飞书节点已完成。' if already_finished else f'已完成「{name}」节点，并从飞书回读确认。'
+        return dict(completed=True, message=message)
+
+    def complete_code_review(self, identifier, user):
+        matches = [node for node in self.nodes(identifier) if node['basic'].get('name') == CODE_REVIEW_NODE]
+        if not matches:
+            return False
+        if len(matches) != 1:
+            raise ScheduleError('飞书返回多个同名节点，请打开飞书核对。')
+        review = matches[0]
+        node_key = review['basic']['node_key']
+        # The dependent node can become active shortly after development completes.
+        for _ in range(2):
+            if review['basic'].get('status') != 'not_started':
+                break
+            time.sleep(0.5)
+            review = self.find_node(identifier, node_key)
+        if review['basic'].get('name') != CODE_REVIEW_NODE:
+            raise ScheduleError('节点名称已变化，请打开飞书核对。')
+        status = review['basic'].get('status')
+        if status == 'finished':
+            return True
+        if status != 'doing':
+            raise ScheduleError('节点尚未开始或当前不可完成，请打开飞书核对。')
+        owners = (review.get('assignees') or {}).get('owners') or []
+        if not any(str(owner.get('user_key')) == user['key'] for owner in owners):
+            raise ScheduleError('当前飞书用户不是节点负责人，请打开飞书核对。')
+        target = dict(project_key=self.space_id, work_item_id=identifier, node_id=node_key)
+        self.transition_completed_node(target, review, progress='')
+        return True
+
+    def transition_completed_node(self, target, node, *, progress='延期原因和子任务已处理，'):
+        try:
+            required = self.client.call('get_transition_required', dict(
+                project_key=target['project_key'], work_item_id=target['work_item_id'],
+                state_key=target['node_id'], mode='unfinished'))
+        except ScheduleError:
+            raise ScheduleError(f'{progress}无法读取节点完成条件，请打开飞书核对。') from None
+        if not isinstance(required, dict):
+            raise ScheduleError(f'{progress}飞书返回的节点完成条件无法识别。')
+        if any(required.values()):
+            labels = {item['field_key']: item.get('field_name') or item['field_key']
+                      for item in node.get('form_items') or [] if item.get('field_key')}
+            missing = [labels.get(key, key) for group, key_name in (('form_items', 'key'), ('node_fields', 'field_key'))
+                       for item in required.get(group) or [] if (key := item.get(key_name))]
+            if required.get('tasks'):
+                missing.append('子任务')
+            detail = '、'.join(dict.fromkeys(missing)) or '飞书节点必填项'
+            raise ScheduleError(f'{progress}节点完成条件仍未满足。请在飞书核对：{detail}。')
+        try:
+            self.client.call('transition_node', dict(target, action='confirm'))
+        except ScheduleError:
+            # The server can finish a transition before its response is lost.
+            pass
+        try:
+            latest = self.find_node(target['work_item_id'], target['node_id'])
+        except ScheduleError:
+            raise ScheduleError('节点流转结果未确认，请先打开飞书核对。') from None
+        if latest['basic'].get('status') != 'finished':
+            raise ScheduleError(f'{progress}飞书回读显示节点尚未完成，请在飞书核对。')
 
     def preview(self, data):
         item = self.context(data)
@@ -734,7 +899,7 @@ class FeishuProject:
     def handle(self, route, data):
         handlers = {'metadata': self.metadata, 'overview': self.overview, 'release-overview': self.release_overview,
                     'releases': self.releases, 'detail': self.detail, 'link': self.link,
-                    'preview': self.preview, 'save': self.save}
+                    'preview': self.preview, 'save': self.save, 'complete-node': self.complete_node}
         if route not in handlers:
             raise ScheduleError('排期接口不存在。')
         return handlers[route](data)

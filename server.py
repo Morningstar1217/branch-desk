@@ -21,9 +21,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from conflict_resolver import ConflictResolver, open_codex
 from feishu_project import FeishuProject, ScheduleError
 from development import DevelopmentLauncher
+from branch_testing import BranchTestingLauncher
 from worktree_services import WorktreeServices, service_options, validate_service_config
 from backend_services import BackendServices
-from batch_merge import BatchMerger
+from batch_merge import BatchMerger, SYNC_WORKERS
 from operation_history import LEGACY_SPACE_ID, OperationHistory, record_operation
 from workbench_runtime import RuntimeSession, RuntimeError as WorkbenchRuntimeError
 from platform_config import ProjectRegistry, history_file, project_id, read_pinned, repository, write_pinned
@@ -94,10 +95,12 @@ class Repository:
         self.common = self.common_dir(self.root)
         self.bibase = service_options(self.root)['preset'] == 'bibase'
         self.plans = {}
+        self.merge_plan_lock = threading.Lock()
         self.commit_plans = {}
         self.change_plans = {}
         self.resolution_plans = {}
         self.push_plans = {}
+        self.merge_preparations = {}
         self.release_plans = {}
         self.branch_delete_plans = {}
         self.merged_cleanup_plans = {}
@@ -280,7 +283,8 @@ class Repository:
                 branch['sync'] = dict(status=status, ahead=ahead, behind=behind, ref=remote_ref)
             except (GuardError, ValueError) as error:
                 branch['sync'] = dict(status='unknown', ref=remote_ref, error=str(error))
-        return dict(root=self.root, worktrees=self.worktrees(), refs=refs, branches=branches)
+        return dict(root=self.root, worktrees=self.worktrees(), refs=refs, branches=branches,
+                    batchSyncParallelism=SYNC_WORKERS, batchSyncRolling=True)
 
     def release_context(self, path, force=False):
         if not isinstance(force, bool):
@@ -297,8 +301,8 @@ class Repository:
         if tree['locked'] or tree['prunable']:
             raise GuardError('worktree 已锁定或登记异常，请先检查，工具不会强制移除。')
         state = self.snapshot(path)
-        if not state['branch'] or state['branch'] == 'master':
-            raise GuardError('分离 HEAD 或 master 工作区不能在这里释放。')
+        if not state['branch']:
+            raise GuardError('分离 HEAD 工作区不能在这里释放。')
         if state['status'] or state['operations']:
             raise GuardError('存在未提交改动、未跟踪文件或 Git 操作，请先保留并处理后再释放。')
         admin = Path(git(path, 'rev-parse', '--absolute-git-dir')[1].strip())
@@ -436,8 +440,6 @@ class Repository:
         if not item:
             raise GuardError('只能删除当前仓库已存在的本地分支。')
         branch = item['name']
-        if branch == 'master':
-            raise GuardError('master 为受保护分支，不能删除。')
         occupied = [w['path'] for w in self.worktrees() if w['branch'] == branch]
         if occupied:
             raise GuardError('分支仍被 worktree 占用，请先释放对应工作区：\n' + '\n'.join(occupied))
@@ -507,7 +509,7 @@ class Repository:
         ref = 'refs/remotes/origin/master'
         baseline = next((item for item in self.refs() if item['ref'] == ref), None)
         if not baseline:
-            raise GuardError('缺少 origin/master 本地引用，请先点击右上角“刷新”，再检查已合并分支。')
+            raise GuardError('缺少 origin/master 本地引用，请先使用“刷新远端引用”，再检查已合并分支。')
         return root, baseline
 
     def merged_cleanup_context(self, ref, discard_ignored=False):
@@ -518,7 +520,7 @@ class Repository:
         if not item:
             raise GuardError('只能清理当前仓库已存在的本地分支。')
         branch = item['name']
-        if branch in ('master', 'main', 'pre', 'test') or 'sentry' in branch.casefold():
+        if branch in ('main', 'pre', 'test') or 'sentry' in branch.casefold():
             raise GuardError('环境分支和 Sentry 分支保留，不参与批量清理。')
         pinned = read_pinned(self.common) or []
         if ref in pinned or 'refs/remotes/origin/' + branch in pinned:
@@ -527,19 +529,12 @@ class Repository:
             raise GuardError('工具启动工作区的当前分支保留。')
         if git(self.root, 'merge-base', '--is-ancestor', item['sha'], baseline['sha'], allowed=(0, 1))[0]:
             raise GuardError('尚未完整合入 origin/master，保留本地分支。')
-        parts = git(self.root, 'for-each-ref', '--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)', ref)[1].rstrip('\n').split('\0')
-        upstream = parts[0]
-        if upstream and (len(parts) != 3 or parts[1] in ('', '.') or parts[2] != ref):
-            raise GuardError('上游不是同名远端分支，请先核对跟踪配置。')
-        # Git branch -d also checks the same-name upstream, or the launch HEAD without one.
-        delete_base = git(self.root, 'rev-parse', '--verify', upstream + '^{commit}')[1].strip() if upstream else root['head']
-        if git(self.root, 'merge-base', '--is-ancestor', item['sha'], delete_base, allowed=(0, 1))[0]:
-            raise GuardError('虽然已合入 origin/master，但普通删除的同名上游或启动目录 HEAD 尚未包含该分支；请在单项操作中检查。')
+        upstream = git(self.root, 'for-each-ref', '--format=%(upstream)', ref)[1].rstrip('\n')
         trees = [tree for tree in self.worktrees() if tree['branch'] == branch]
         if len(trees) > 1:
             raise GuardError('分支被多个 worktree 占用，请先人工检查。')
         release = self.release_context(trees[0]['path'], force=discard_ignored) if trees else None
-        return dict(ref=ref, branch=branch, head=item['sha'], upstream=upstream, delete_base=delete_base,
+        return dict(ref=ref, branch=branch, head=item['sha'], upstream=upstream,
                     base_ref=baseline['ref'], base=baseline['sha'], root_path=root['path'],
                     root_head=root['head'], root_branch=root['branch'], force=discard_ignored, release=release)
 
@@ -594,30 +589,31 @@ class Repository:
                     raise GuardError('释放前现场已变化，请重新预览。')
                 self.release_worktree(checked['plan'], confirmation=True)
                 result['released'] = True
-            root, baseline = self.merged_cleanup_base()
-            if (baseline['sha'] != context['base'] or root['head'] != context['root_head'] or
-                    root['branch'] != context['root_branch']):
-                raise GuardError('释放后合并基准或启动工作区已变化，保留本地分支。')
-            deletion = self.preview_branch_delete(context['ref'])
-            if (deletion['head'] != context['head'] or deletion['upstream'] != context['upstream'] or
-                    deletion['base'] != context['delete_base']):
-                raise GuardError('释放后分支或同名上游已变化，保留本地分支。')
-            self.delete_branch(deletion['plan'], confirmation=True)
+            deletion = self.merged_cleanup_context(context['ref'], context['force'])
+            if deletion != dict(context, release=None):
+                raise GuardError('释放后分支、工作区或合并基准已变化，保留本地分支。')
+            # The reviewed origin/master ancestry check authorizes deletion independently
+            # of the upstream and launch HEAD used by Git's ordinary branch -d check.
+            git(self.root, 'branch', '-D', '--', context['branch'])
+            if any(item['ref'] == context['ref'] for item in self.refs()):
+                raise GuardError('删除后的分支状态与预期不符，请刷新检查，不会自动重试。')
+            self.plans.clear()
+            self.push_plans.clear()
             result.update(deleted=True, status='succeeded')
         except (GuardError, ValueError, OSError) as error:
             result['error'] = str(error)
         return result
 
-    def fetch_remote(self):
+    def fetch_remote(self, remote="origin"):
         self.resolver.guard()
         self.plans.clear()
         if self.common_dir(self.root) != self.common:
             raise GuardError("仓库归属已变化，请重启工具。")
-        git(self.root, "remote", "get-url", "origin")
+        git(self.root, "remote", "get-url", "--", remote)
         # Explicit mapping prevents custom fetch/prune settings from changing local branches or tags.
-        _, output = git(self.root, "-c", "fetch.pruneTags=false", "-c", "remote.origin.pruneTags=false",
+        _, output = git(self.root, "-c", "fetch.pruneTags=false", "-c", "remote." + remote + ".pruneTags=false",
                         "fetch", "--prune", "--no-tags", "--no-recurse-submodules", "--refmap=",
-                        "origin", "+refs/heads/*:refs/remotes/origin/*", display=True)
+                        "--", remote, "+refs/heads/*:refs/remotes/" + remote + "/*", display=True)
         return dict(output=output)
 
     def source(self, ref):
@@ -626,8 +622,9 @@ class Repository:
             raise GuardError("来源分支不存在或已变化，请刷新列表。")
         return git(self.root, "rev-parse", "--verify", item["sha"] + "^{commit}")[1].strip()
 
-    def update_branch(self, path, branch, head, confirmed):
-        self.batch.guard()
+    def update_branch(self, path, branch, head, confirmed, *, fetch=True, allow_missing=False, batch_running=False):
+        if not batch_running:
+            self.batch.guard()
         self.resolver.guard()
         if confirmed is not True:
             raise GuardError('请先核对分支并明确确认更新。')
@@ -655,7 +652,8 @@ class Repository:
         config = git(path, 'config', '--null', '--list')[1]
 
         def recheck():
-            self.batch.guard()
+            if not batch_running:
+                self.batch.guard()
             self.resolver.guard()
             if self.snapshot(path) != state or git(path, 'config', '--null', '--list')[1] != config:
                 raise GuardError('更新检查后分支、工作区或 Git 配置已变化；请重新检查，未合入远端提交。')
@@ -674,14 +672,20 @@ class Repository:
         for plans in (self.plans, self.commit_plans, self.change_plans, self.resolution_plans,
                       self.push_plans, self.release_plans, self.branch_delete_plans):
             plans.clear()
-        try:
-            git(path, '-c', 'fetch.pruneTags=false', '-c', 'remote.origin.pruneTags=false',
-                'fetch', '--no-prune', '--no-tags', '--no-recurse-submodules', '--refmap=',
-                '--', 'origin', '+' + ref + ':' + tracking, display=True)
-        except GuardError as error:
-            raise GuardError(str(error).replace(urls[0], self.push_url_label(urls[0]))) from None
+        if fetch:
+            try:
+                git(path, '-c', 'fetch.pruneTags=false', '-c', 'remote.origin.pruneTags=false',
+                    'fetch', '--no-prune', '--no-tags', '--no-recurse-submodules', '--refmap=',
+                    '--', 'origin', '+' + ref + ':' + tracking, display=True)
+            except GuardError as error:
+                raise GuardError(str(error).replace(urls[0], self.push_url_label(urls[0]))) from None
         recheck()
-        sha = git(path, 'rev-parse', '--verify', tracking + '^{commit}')[1].strip()
+        code, value = git(path, 'rev-parse', '--verify', '--quiet', tracking + '^{commit}', allowed=(0, 1))
+        if code:
+            if allow_missing:
+                return dict(state=state, output='未设置同名远端分支，本地提交已保留。', status='local', count=0)
+            raise GuardError('同名远端分支不存在，请刷新远端引用后核对。')
+        sha = value.strip()
         if sha == head:
             return dict(state=state, output='已与 origin 同名分支同步，无需更新。', status='unchanged', count=0)
         if not git(path, 'merge-base', '--is-ancestor', sha, head, allowed=(0, 1))[0]:
@@ -689,7 +693,21 @@ class Repository:
             return dict(state=state, output=f'本地领先 origin 同名分支 {count} 个提交，已保留本地提交；未推送。',
                         status='ahead', count=count)
         if git(path, 'merge-base', '--is-ancestor', head, sha, allowed=(0, 1))[0]:
-            raise GuardError('本地与 origin 同名分支已分叉，无法快进更新；请自行审查处理，不会自动合并或重置。')
+            if branch == 'master':
+                raise GuardError('本地 master 与 origin/master 已分叉，请先人工审查处理。')
+            if not shutil.which('codex'):
+                raise GuardError('未找到 Codex CLI，请先安装并登录后更新分叉分支。')
+            preview = self.preview(path, tracking)
+            if preview['sourceSha'] != sha or preview['state'] != state:
+                self.plans.pop(preview['plan'], None)
+                raise GuardError('更新来源或工作区已变化，请重新检查并确认更新。')
+            recheck()
+            self.plans[preview['plan']]['update'] = dict(ref=tracking, sha=sha)
+            merged = self.merge(preview['plan'])
+            if merged['kind'] not in ('pending', 'conflicts'):
+                raise GuardError('分叉更新未完成，请检查工作区与 Git 输出：\n' + merged['output'])
+            return dict(state=merged['state'], output=merged['output'], status='codex',
+                        count=preview['count'], kind=merged['kind'])
         incoming = git(path, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only',
                        '--diff-filter=ACMT', '-z', head, sha, '--')[1].split('\0')
         tracked = set(git(path, 'ls-files', '-z')[1].split('\0'))
@@ -713,6 +731,102 @@ class Repository:
         return dict(state=after, output=f'已从 origin 同名分支快进更新 {count} 个提交。\n' + output,
                     status='updated', count=count)
 
+    def prepare_merges(self, sources, targets):
+        self.batch.guard()
+        self.resolver.guard()
+        if not all(isinstance(values, list) and 0 < len(values) <= 30 and
+                   all(isinstance(ref, str) for ref in values) and len(set(values)) == len(values)
+                   for values in (sources, targets)):
+            raise GuardError('合并来源与目标无效，请重新选择分支。')
+        selected = self.batch._targets(targets)
+        configured = sorted(git(self.root, 'remote')[1].splitlines(), key=len, reverse=True)
+        remote_refs = {'origin': {'refs/heads/' + target['branch'] for target in selected}}
+        for ref in sources:
+            self.source(ref)
+            if ref.startswith('refs/remotes/'):
+                name = ref.removeprefix('refs/remotes/')
+                remote = next((value for value in configured if name.startswith(value + '/')), '')
+                if not remote:
+                    raise GuardError('该远端引用没有对应的远端配置，无法更新来源分支。')
+                remote_refs.setdefault(remote, set()).add('refs/heads/' + name[len(remote) + 1:])
+            if any(ref in (target['ref'], 'refs/heads/' + target['branch'],
+                           'refs/remotes/origin/' + target['branch']) for target in selected):
+                raise GuardError('来源和目标不能是同一分支。')
+        for target in selected:
+            if target['state']:
+                branch = target['branch']
+                remote = git(target['path'], 'config', '--get-all', 'branch.' + branch + '.remote', allowed=(0, 1))[1].splitlines()
+                merge = git(target['path'], 'config', '--get-all', 'branch.' + branch + '.merge', allowed=(0, 1))[1].splitlines()
+                if (remote or merge) and (remote != ['origin'] or merge != ['refs/heads/' + branch]):
+                    raise GuardError('更新只支持 origin 同名上游，请先检查跟踪配置。')
+        self.merge_preparations.clear()
+        self.batch.plans.clear()
+        for remote in remote_refs:
+            self.fetch_remote(remote)
+        # A deleted source must fail before any target worktree is updated.
+        tips = {ref: self.source(ref) for ref in sources}
+        current = self.batch._targets(targets)
+        for before, after in zip(selected, current):
+            if before['state'] != after['state'] or (before['ref'].startswith('refs/heads/') and before['sha'] != after['sha']):
+                raise GuardError('刷新远端后目标分支或工作区已变化，请重新预览。')
+        updates = []
+        for target in current:
+            if not target['path']:
+                continue
+            state = target['state']
+            updated = self.update_branch(target['path'], target['branch'], state['head'], True,
+                                         fetch=False, allow_missing=True)
+            updates.append(dict(branch=target['branch'], path=target['path'],
+                                status=updated['status'], count=updated['count']))
+            if updated['status'] == 'codex':
+                return dict(updated, updates=updates)
+        selected = self.batch._targets(targets)
+        cached = {item['ref']: item['sha'] for item in self.refs()}
+        context = []
+        for remote, refs in remote_refs.items():
+            urls = git(self.root, 'remote', 'get-url', '--all', '--', remote)[1].splitlines()
+            if len(urls) != 1 or not urls[0] or urls[0].startswith('-'):
+                raise GuardError('远端必须对应一个明确的地址，请检查 URL 配置。')
+            context.append(dict(remote=remote, url=urls[0], tips={
+                ref: cached.get('refs/remotes/' + remote + '/' + ref.removeprefix('refs/heads/'), '')
+                for ref in sorted(refs)}))
+        identifier = secrets.token_urlsafe(24)
+        self.merge_preparations[identifier] = dict(sources=tips, targets=selected, remote_context=context, time=time.monotonic())
+        return dict(status='ready', preparation=identifier, updates=updates)
+
+    def consume_merge_preparation(self, identifier, sources, targets):
+        prepared = self.merge_preparations.pop(identifier, None) if isinstance(identifier, str) else None
+        if (not prepared or time.monotonic() - prepared['time'] >= 600 or
+                list(prepared['sources']) != sources or [target['ref'] for target in prepared['targets']] != targets):
+            raise GuardError('合并更新检查已失效，请重新预览。')
+        if (self.batch._targets(targets) != prepared['targets'] or
+                any(self.source(ref) != sha for ref, sha in prepared['sources'].items())):
+            raise GuardError('更新后来源或目标已变化，请重新预览。')
+        self.check_merge_remote(prepared['remote_context'])
+        return prepared['remote_context']
+
+    def check_merge_remote(self, contexts):
+        for context in contexts or ():
+            if git(self.root, 'remote', 'get-url', '--all', '--', context['remote'])[1].splitlines() != [context['url']]:
+                raise GuardError('预览后 Git 配置已变化，请重新预览。')
+            try:
+                raw = git(self.root, 'ls-remote', '--heads', '--', context['url'], *context['tips'])[1]
+            except GuardError as error:
+                raise GuardError(str(error).replace(context['url'], self.push_url_label(context['url']))) from None
+            tips = dict.fromkeys(context['tips'], '')
+            seen = set()
+            for line in raw.splitlines():
+                parts = line.split()
+                if len(parts) != 2 or parts[1] not in tips:
+                    continue
+                sha, ref = parts
+                if ref in seen or not re.fullmatch(r'[0-9a-f]{40,64}', sha):
+                    raise GuardError('无法核实远端分支，请稍后重新预览。')
+                seen.add(ref)
+                tips[ref] = sha
+            if tips != context['tips']:
+                raise GuardError('预览后远端分支已变化，请重新预览并更新当前分支。')
+
     def open_codex_conversation(self, path, branch):
         state = self.snapshot(path)
         if not isinstance(branch, str) or not branch or state['branch'] != branch:
@@ -731,8 +845,20 @@ class Repository:
             raise GuardError('无法打开 Codex，请检查本机桌面应用。') from None
         return dict(branch=branch)
 
-    def preview(self, path, ref):
+    def merge_preflight(self, path, head, source):
+        try:
+            code, output = git(path, 'merge-tree', '--write-tree', '--name-only',
+                               '--no-messages', '-z', head, source, allowed=(0, 1))
+        except GuardError:
+            return dict(status='unavailable', files=[])
+        fields = output.split('\0')
+        if not re.fullmatch(r'[0-9a-f]{40,64}', fields[0]):
+            return dict(status='unavailable', files=[])
+        return dict(status='conflicts' if code else 'clean', files=sorted(set(filter(None, fields[1:]))))
+
+    def preview(self, path, ref, preparation=None):
         state = self.snapshot(path)
+        remote_context = self.consume_merge_preparation(preparation, [ref], ['refs/heads/' + state['branch']]) if preparation else None
         path = state["path"]
         sha = self.source(ref)
         if ref == "refs/heads/" + state["branch"]:
@@ -745,49 +871,74 @@ class Repository:
         stat = git(path, "diff", "--no-ext-diff", "--no-textconv", "--stat", base.strip(), sha, "--", display=True)[1]
         patch = git(path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=3", base.strip(), sha, "--", display=True)[1]
         incoming = git(path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "--diff-filter=ACMT", "-z", base.strip(), sha, "--")[1].split("\0")
+        preflight = self.merge_preflight(path, state['head'], sha) if count and not state['blocked'] else dict(status='skipped', files=[])
         plan_id = secrets.token_urlsafe(24)
-        self.plans = {k: v for k, v in self.plans.items() if time.monotonic() - v["time"] < 600}
-        if len(self.plans) >= 100:
-            self.plans.clear()
-        self.plans[plan_id] = dict(path=path, ref=ref, sha=sha, state=state, incoming=incoming, time=time.monotonic())
+        with self.merge_plan_lock:
+            self.plans = {k: v for k, v in self.plans.items() if time.monotonic() - v["time"] < 600}
+            if len(self.plans) >= 100:
+                self.plans.clear()
+            self.plans[plan_id] = dict(path=path, ref=ref, sha=sha, state=state, incoming=incoming,
+                                       time=time.monotonic(), remote_context=remote_context)
         return dict(plan=plan_id, state=state, source=ref, sourceSha=sha, count=count,
-                    commits=commits, stat=stat, patch=patch)
+                    commits=commits, stat=stat, patch=patch, preflight=preflight)
 
     @record_operation('merge', 'plans')
     def merge(self, plan_id):
-        self.resolver.guard()
-        plan = self.plans.pop(plan_id, None) if isinstance(plan_id, str) else None
+        with self.merge_plan_lock:
+            plan = self.plans.pop(plan_id, None) if isinstance(plan_id, str) else None
         if not plan or time.monotonic() - plan["time"] >= 600:
             raise GuardError("预览已失效，请重新预览。")
+        parallel = plan.get('parallel', False)
+        check_refs = plan.get('check_refs')
+        self.resolver.guard(plan["path"] if parallel else None)
         state = self.snapshot(plan["path"])
         if state["blocked"]:
             raise GuardError(state["blocked"])
         if state != plan["state"] or self.source(plan["ref"]) != plan["sha"]:
             raise GuardError("预览后分支或工作区已变化，请重新预览。")
+        self.check_merge_remote(plan.get("remote_context"))
         tracked = set(git(plan["path"], "ls-files", "-z")[1].split("\0"))
         # Git's ort strategy can overwrite ignored files despite --no-overwrite-ignore.
         for filename in filter(None, plan["incoming"]):
             relative = Path(filename)
             for part in (relative, *relative.parents):
-                if part == Path(".") or str(part) in tracked:
+                if part == Path(".") or part.as_posix() in tracked:
                     continue
                 local = Path(plan["path"]) / part
                 if os.path.lexists(local) and (part == relative or local.is_symlink() or not local.is_dir()):
                     raise GuardError("来源将覆盖本地未跟踪或忽略路径，请先保留并处理：" + str(part))
-        self.resolver.forget(plan["path"])
+        self.resolver.forget(plan["path"], parallel=parallel)
+        if check_refs:
+            check_refs()
         # --no-ff also stops a fast-forward from moving HEAD before a separate commit.
-        code, output = git(plan["path"], "-c", "merge.autoStash=false", "-c", "rerere.enabled=false",
+        rerere = "rerere.enabled=false" if parallel else "rerere.enabled=true"
+        code, output = git(plan["path"], "-c", "merge.autoStash=false", "-c", rerere,
+                           "-c", "rerere.autoupdate=false",
                            "merge", "--no-commit", "--no-ff", "--no-autostash", "--no-overwrite-ignore",
                            "--", plan["sha"], allowed=(0, 1, 128), display=True)
         after = self.snapshot(plan["path"])
         kind = "conflicts" if after["conflicts"] else "pending" if "MERGE_HEAD" in after["operations"] else "unchanged" if code == 0 else "failed"
-        if kind == "conflicts":
+        reused = 0
+        update = plan.get('update')
+        if kind == "conflicts" or (update and kind == "pending"):
+            try:
+                with self.resolver.rerere_lock:
+                    if parallel:
+                        # Linked worktrees share rr-cache; replay it after the parallel merge.
+                        git(plan['path'], '-c', 'rerere.enabled=true', 'rerere', '--no-rerere-autoupdate')
+                    remaining = git(plan['path'], '-c', 'rerere.enabled=true', '-c', 'core.quotePath=true',
+                                    'rerere', 'remaining')[1].splitlines()
+                reused = max(0, len(after['conflicts']) - len(remaining))
+            except GuardError:
+                pass
+            conflict_state = dict(after, reused=reused)
+            options = dict(update=update) if update else {}
+            if parallel:
+                options.update(parallel=True, check_refs=check_refs)
             if self.history:
-                after["resolution"] = self.resolver.start(plan["path"], after,
-                    on_update=lambda public: self.history.resolution(plan.get('_history_id'), public))
-            else:
-                after["resolution"] = self.resolver.start(plan["path"], after)
-        return dict(kind=kind, output=output, state=after)
+                options['on_update'] = lambda public: self.history.resolution(plan.get('_history_id'), public)
+            after["resolution"] = self.resolver.start(plan["path"], conflict_state, **options)
+        return dict(kind=kind, output=output, state=after, reused=reused)
 
     def resolution_context(self, path):
         self.batch.guard()
@@ -870,17 +1021,18 @@ class Repository:
         git(path, 'diff', '--cached', '--check', '--', *[':(top,literal)' + name for name in files])
         if git(path, 'diff', '--no-ext-diff', '--no-textconv', '--quiet', '--', *[':(top,literal)' + name for name in files], allowed=(0, 1))[0]:
             raise GuardError('暂存期间文件再次变化，请重新检查；已暂存内容保留，尚未提交。')
+        warning = self.resolver.remember_resolution(path, files)
         self.resolver.forget(path)
         for plans in (self.plans, self.commit_plans, self.push_plans, self.resolution_plans):
             plans.clear()
-        return dict(state=self.snapshot(path), summary='已确认并暂存冲突文件，请检查全部暂存内容后单独提交。')
+        return dict(state=self.snapshot(path), summary='已确认并暂存冲突文件，请检查全部暂存内容后单独提交。' + warning)
 
-    def commit_context(self, path, mode="merge", require_staged=True):
+    def commit_context(self, path, mode="merge", require_staged=True, *, parallel=False):
         if mode not in ("merge", "worktree"):
             raise GuardError("提交模式无效，请重新检查。")
         if mode == "worktree":
             self.batch.guard()
-        self.resolver.guard()
+        self.resolver.guard(path if parallel else None)
         state = self.snapshot(path)
         path, branch = state["path"], state["branch"]
         if not branch:
@@ -1056,8 +1208,8 @@ class Repository:
             message = message[:4050] + '\n…说明已截断，请在合并预览中查看完整来源和提交。'
         return commit_message(message, branch, self.bibase)
 
-    def preview_commit(self, path, message=None, mode="merge"):
-        context = self.commit_context(path) if mode == "merge" else self.commit_context(path, mode)
+    def preview_commit(self, path, message=None, mode="merge", *, parallel=False):
+        context = self.commit_context(path, mode, parallel=parallel)
         state = context["state"]
         path, branch = state["path"], state["branch"]
         message = (self.merge_message(branch, path, state['head'], context['parents']) if message is None and mode == "merge"
@@ -1066,7 +1218,8 @@ class Repository:
         self.commit_plans = {k: v for k, v in self.commit_plans.items() if time.monotonic() - v["time"] < 600}
         if len(self.commit_plans) >= 100:
             self.commit_plans.clear()
-        self.commit_plans[identifier] = dict(context=context, message=message, mode=mode, time=time.monotonic())
+        self.commit_plans[identifier] = dict(context=context, message=message, mode=mode,
+                                             parallel=parallel, time=time.monotonic())
         return dict(plan=identifier, mode=mode, path=path, branch=branch, head=state["head"], state=state, message=message,
                     warning="本次提交包含暂存区全部改动；取消预览会保留已暂存内容。" if mode == "worktree" else "",
                     files=git(path, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-status", "--no-renames", display=True)[1],
@@ -1081,14 +1234,13 @@ class Repository:
         before = plan["context"]
         path = before["state"]["path"]
         mode = plan.get("mode", "merge")
-        current = self.commit_context(path) if mode == "merge" else self.commit_context(path, mode)
-        if current != before:
+        parallel = plan.get('parallel', False)
+        if self.commit_context(path, mode, parallel=parallel) != before:
             raise GuardError("提交预览后分支、索引、配置或文件内容已变化，请重新预览。")
         if os.environ.get("HUSKY") == "0" or os.environ.get("HUSKY_SKIP_HOOKS"):
             raise GuardError("当前环境禁用了 Git hooks，请恢复后再提交。")
         expected_tree = git(path, "write-tree")[1].strip()
-        current = self.commit_context(path) if mode == "merge" else self.commit_context(path, mode)
-        if current != before:
+        if self.commit_context(path, mode, parallel=parallel) != before:
             raise GuardError("提交前暂存内容已变化，请重新预览。")
         with tempfile.TemporaryDirectory(prefix="worktree-merge-commit-") as directory:
             filename = Path(directory) / "message.txt"
@@ -1111,8 +1263,12 @@ class Repository:
             commit_message(actual_message, state["branch"], self.bibase)
         except GuardError as error:
             raise GuardError("提交已创建 " + sha + "，但校验未通过：" + str(error) + " 未自动回退或修订，请人工检查。") from None
-        self.plans.clear()
-        self.resolver.forget(path)
+        with self.merge_plan_lock:
+            if parallel:
+                self.plans = {token: pending for token, pending in self.plans.items() if pending['path'] != path}
+            else:
+                self.plans.clear()
+        self.resolver.forget(path, parallel=parallel)
         return dict(sha=sha, message=actual_message, output=output, state=self.snapshot(path))
 
     def read_history(self):
@@ -1153,8 +1309,6 @@ class Repository:
     def push_context(self, path):
         self.resolver.guard()
         state = self.snapshot(path)
-        if state['branch'] == 'master':
-            raise GuardError('禁止推送 master，请选择其他分支。')
         if state['blocked']:
             raise GuardError(state['blocked'])
         path, branch = state['path'], state['branch']
@@ -1222,16 +1376,23 @@ class Repository:
         plan = self.push_plans.pop(identifier, None) if isinstance(identifier, str) else None
         if not plan or time.monotonic() - plan['time'] >= 600:
             raise GuardError('推送预览已失效，请重新预览。')
+        check_context = plan.get('check_context')
         context = plan['context']
         path = context['state']['path']
-        if self.push_context(path) != context or self.remote_tip(context) != plan['tip']:
+        if ((not check_context and self.push_context(path) != context) or
+                self.remote_tip(context) != plan['tip']):
             raise GuardError('预览后本地或远端已变化，请重新预览；未执行推送。')
+        if check_context:
+            context = check_context()
         if plan.get('unchanged'):
             return dict(sha=context['state']['head'], remote=context['remote'], ref=context['ref'],
                         output='远端已一致，无需推送。', state=self.snapshot(path), unchanged=True)
         args = ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no']
-        if not context['state']['upstream']:
+        set_upstream = plan.get('set_upstream') if not context['state']['upstream'] else None
+        if not context['state']['upstream'] and not set_upstream:
             args.append('--set-upstream')
+        if plan.get('check_stop'):
+            plan['check_stop']()
         try:
             code, output = git(path, *args, '--', context['remote'], 'HEAD:' + context['ref'], allowed=(0, 1, 128), display=True)
             output = output.replace(context['url'], self.push_url_label(context['url']))
@@ -1239,8 +1400,27 @@ class Repository:
                 raise GuardError(output)
         except GuardError as error:
             raise GuardError(str(error).replace(context['url'], self.push_url_label(context['url'])) + '\n推送结果未确认，请核对远端后重新预览；不会自动重试或强推。') from None
+        if set_upstream:
+            try:
+                set_upstream(context)
+            except ValueError as error:
+                raise GuardError('远端已回读确认，上游配置未确认：' + str(error)) from None
         return dict(sha=context['state']['head'], remote=context['remote'], ref=context['ref'],
                     output=output, state=self.snapshot(path))
+
+    def set_push_upstream(self, context):
+        path = context['state']['path']
+        section = 'branch.' + context['state']['branch']
+        settings = {section + '.remote': context['remote'], section + '.merge': context['ref']}
+        autorebase = git(path, 'config', '--get', 'branch.autoSetupRebase', allowed=(0, 1))[1].strip().lower()
+        if autorebase in ('remote', 'always'):
+            settings[section + '.rebase'] = 'true'
+        for key, value in settings.items():
+            git(path, 'config', '--local', '--replace-all', '--', key, value)
+        for key, value in settings.items():
+            if git(path, 'config', '--get-all', '--', key)[1].splitlines() != [value]:
+                raise GuardError('同名上游配置回读不一致，请检查工作区。')
+        return settings
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1396,6 +1576,10 @@ class Handler(BaseHTTPRequestHandler):
             repo = self.server.repo
             if getattr(self.server, 'restart_requested', False) is True and self.path != '/api/runtime':
                 raise GuardError('工作台正在重启，请等待重新连接。')
+            testing = getattr(self.server, 'testing', None)
+            if testing and self.path not in ('/api/testing/start', '/api/runtime', '/api/overview', '/api/status',
+                    '/api/services/status', '/api/development/status', '/api/batch/status', '/api/history', '/api/task-links'):
+                testing.guard()
             if self.path.startswith('/api/projects/'):
                 return self.project_action(repo, data)
             if (getattr(repo, 'batch', None) and self.path not in
@@ -1428,6 +1612,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise GuardError('常用分支请求格式无效。')
                 result = {'pinned': write_pinned(repo.common, data['pinned'])}
             elif self.path == '/api/batch/preview':
+                if not data.get('preparation'):
+                    raise GuardError('合并更新检查已失效，请重新预览。')
                 result = repo.batch.preview(data)
             elif self.path == '/api/batch/start':
                 if any(job['status'] == 'running' for job in self.server.development.status().values()):
@@ -1446,13 +1632,19 @@ class Handler(BaseHTTPRequestHandler):
                     raise GuardError('开发读取任务仍在运行，请等待结束后修复。')
                 result = repo.batch.repair(data.get('id'), data.get('index'))
             elif self.path == '/api/batch/resume/preview':
-                result = repo.batch.preview_resume(data.get('id'))
+                result = repo.batch.preview_resume(data.get('id'), data.get('index'))
             elif self.path == '/api/batch/resume':
                 if any(job['status'] == 'running' for job in self.server.development.status().values()):
                     raise GuardError('开发读取任务仍在运行，请等待结束后继续批量合并。')
                 result = repo.batch.resume(data.get('plan'))
             elif self.path == "/api/services/status":
                 result = self.server.services.status(force=data.get('refresh') is True)
+                if testing:
+                    result['testing'] = testing.status()
+            elif self.path == "/api/testing/start":
+                if any(job['status'] == 'running' for job in self.server.development.status().values()):
+                    raise GuardError('开发读取任务仍在运行，请等待结束后测试。')
+                result = self.server.testing.start(data)
             elif self.path == "/api/services/start/preview":
                 if not isinstance(self.server.services, BackendServices):
                     raise GuardError("此服务无需后端启动预览。")
@@ -1490,8 +1682,8 @@ class Handler(BaseHTTPRequestHandler):
                 ref, expected = data.get('ref'), data.get('expected_ref')
                 if data.get('confirmed') is not True or not isinstance(ref, str) or not isinstance(expected, str):
                     raise GuardError('请在关联窗口核对任务与分支，并明确确认。')
-                if ref and not any(branch['ref'] == ref and ref.startswith('refs/heads/') and
-                                   branch['branch'] != 'master' for branch in repo.branches()):
+                if ref and not any(branch['ref'] == ref and ref.startswith('refs/heads/')
+                                   for branch in repo.branches()):
                     raise GuardError('关联分支已不存在或不是可用的本地需求分支，请重新选择。')
                 repo.history.bind_task(identifier, ref, expected, self.server.schedule.space_id)
                 result = dict(items=repo.history.tasks(self.server.schedule.space_id), warning=repo.history.warning)
@@ -1512,7 +1704,7 @@ class Handler(BaseHTTPRequestHandler):
                     identifier = FeishuProject.identifier(item.get('work_item_id'))
                     expected = item.get('expected_ref')
                     if (not isinstance(expected, str) or not expected.startswith('refs/heads/') or
-                            expected == 'refs/heads/master' or len(expected) > 1024):
+                            len(expected) > 1024):
                         raise GuardError('关联清单包含无效的本地需求分支，请重新预览。')
                     selected.append((identifier, expected))
                 if len({identifier for identifier, _ in selected}) != len(selected):
@@ -1543,8 +1735,6 @@ class Handler(BaseHTTPRequestHandler):
                 if any(job['status'] == 'running' for job in self.server.development.status().values()):
                     raise GuardError('开发读取任务仍在运行，请等待结束后更新分支。')
                 if isinstance(self.server.services, BackendServices):
-                    if data.get('branch') == 'master':
-                        raise GuardError('master 不作为后端更新目标，请选择同名需求分支。')
                     self.server.services.guard_update(data.get('path'))
                 result = repo.update_branch(data.get('path'), data.get('branch'), data.get('head'), data.get('confirmed'))
             elif self.path == '/api/codex/new':
@@ -1571,8 +1761,20 @@ class Handler(BaseHTTPRequestHandler):
                           else repo.release_worktree(data.get('plan'), confirmation=data.get('confirmation')))
             elif self.path == "/api/status":
                 result = repo.snapshot(data.get("path"))
+            elif self.path == '/api/merge/prepare':
+                if any(job['status'] == 'running' for job in self.server.development.status().values()):
+                    raise GuardError('开发读取任务仍在运行，请等待结束后更新分支。')
+                if isinstance(self.server.services, BackendServices):
+                    targets = data.get('targets')
+                    if isinstance(targets, list) and all(isinstance(ref, str) for ref in targets):
+                        for target in repo.batch._targets(targets):
+                            if target['path']:
+                                self.server.services.guard_update(target['path'])
+                result = repo.prepare_merges(data.get('sources'), data.get('targets'))
             elif self.path == "/api/preview":
-                result = repo.preview(data.get("path"), data.get("ref"))
+                if not data.get('preparation'):
+                    raise GuardError('合并更新检查已失效，请重新预览。')
+                result = repo.preview(data.get("path"), data.get("ref"), preparation=data['preparation'])
             elif self.path == '/api/conflicts/preview':
                 result = repo.preview_resolution(data.get('path'))
             elif self.path == '/api/conflicts/resolve':
@@ -1628,15 +1830,6 @@ def main():
     restart_token = os.environ.pop('BRANCH_DESK_RESTART_TOKEN', '')
     if restart_token and not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', restart_token):
         raise WorkbenchRuntimeError('工作台重启会话无效，请重新启动。')
-    if restart_token and platform.IS_WINDOWS:
-        # Let the previous server exit before instance discovery checks for unregistered servers.
-        psutil = platform.windows_psutil()
-        try:
-            psutil.Process(os.getppid()).wait(timeout=5)
-        except psutil.NoSuchProcess:
-            pass
-        except (psutil.TimeoutExpired, psutil.AccessDenied):
-            raise WorkbenchRuntimeError('旧工作台后台尚未退出，请通过启动器重新连接。') from None
     repo = Repository(Path(args.repo).expanduser().resolve())
     with RuntimeSession(repo.common) as runtime:
         # Serial request handling prevents this process from running concurrent merges.
@@ -1658,6 +1851,7 @@ def main():
             server.development = DevelopmentLauncher(repo, server.schedule)
             service_class = BackendServices if service_options(repo.root).get('kind') == 'backend' else WorktreeServices
             server.services = service_class(repo, registered.get('service'))
+            server.testing = BranchTestingLauncher(repo, server.services)
             url = f"http://127.0.0.1:{server.server_port}/#{server.token}"
             runtime.publish(url)
             print("\nBranch Desk · 只监听本机，批量确认后可本地提交，不自动推送", flush=True)
@@ -1670,6 +1864,8 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            if hasattr(server, 'testing'):
+                server.testing.close()
             repo.batch.close()
             if hasattr(server, 'development'):
                 server.development.close()
@@ -1683,10 +1879,7 @@ def main():
         command = [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), '--repo', repo.root,
                    '--port', str(server.server_port), '--no-browser']
         try:
-            if platform.IS_WINDOWS:
-                subprocess.Popen(command, env=environment, **platform.child_options())
-            else:
-                os.execve(sys.executable, command, environment)
+            os.execve(sys.executable, command, environment)
         except OSError:
             raise WorkbenchRuntimeError('工作台重启启动失败，请通过启动器重新启动并连接。') from None
 

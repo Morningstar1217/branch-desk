@@ -124,11 +124,19 @@ def process_alive(pid):
         return platform.process_alive(pid)
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    # A zombie still accepts kill(pid, 0), but cannot keep a service running.
+    try:
+        result = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='],
+                                capture_output=True, text=True, timeout=2)
+        if result.returncode == 0 and not result.stderr.strip():
+            return not result.stdout.strip().startswith('Z')
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return True
 
 
 def legacy_process():

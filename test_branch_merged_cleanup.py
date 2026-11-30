@@ -62,33 +62,50 @@ class MergedCleanupChecks(unittest.TestCase):
         self.cmd('update-ref', 'refs/remotes/origin/master', self.base)
         with self.assertRaisesRegex(GuardError, '尚未完整合入'):
             self.preview()
+        self.cmd('update-ref', '-d', 'refs/remotes/origin/incoming')
+        with self.assertRaisesRegex(GuardError, '尚未完整合入'):
+            self.preview()
+        self.assertEqual(self.cmd('rev-parse', self.ref), self.incoming)
         self.cmd('update-ref', '-d', 'refs/remotes/origin/master')
         with self.assertRaisesRegex(GuardError, '缺少 origin/master'):
             self.repo.merged_cleanup_list()
 
-    def test_wrong_missing_or_unmerged_upstream_stops_before_releasing(self):
-        wt = self.worktree()
-        self.cmd('update-ref', 'refs/remotes/origin/target', self.incoming)
-        self.cmd('branch', '--set-upstream-to=origin/target', 'incoming')
-        with self.assertRaisesRegex(GuardError, '上游不是同名'):
-            self.preview()
-        self.cmd('branch', '--set-upstream-to=origin/incoming', 'incoming')
-        self.cmd('update-ref', 'refs/remotes/origin/incoming', self.base)
-        with self.assertRaisesRegex(GuardError, '普通删除'):
-            self.preview()
-        self.cmd('update-ref', '-d', 'refs/remotes/origin/incoming')
-        with self.assertRaises(GuardError):
-            self.preview()
-        self.cmd('branch', '--unset-upstream', 'incoming')
-        with self.assertRaisesRegex(GuardError, '普通删除'):
-            self.preview()
-        self.assertTrue(wt.exists())
+    def test_master_merged_branch_is_deleted_independently_of_upstream_and_launch_head(self):
+        for tracking in ('missing', 'behind', 'unset', 'different'):
+            with self.subTest(tracking=tracking):
+                self.cmd('update-ref', self.ref, self.incoming)
+                self.cmd('update-ref', 'refs/remotes/origin/incoming', self.incoming)
+                self.cmd('branch', '--set-upstream-to=origin/incoming', 'incoming')
+                if tracking == 'missing':
+                    self.cmd('update-ref', '-d', 'refs/remotes/origin/incoming')
+                elif tracking == 'behind':
+                    self.cmd('update-ref', 'refs/remotes/origin/incoming', self.base)
+                elif tracking == 'unset':
+                    self.cmd('branch', '--unset-upstream', 'incoming')
+                else:
+                    self.cmd('update-ref', 'refs/remotes/origin/target', self.base)
+                    self.cmd('branch', '--set-upstream-to=origin/target', 'incoming')
+                wt = self.worktree()
+                before = self.repo.snapshot(self.target)
+                remote_refs = git(self.path, 'for-each-ref', 'refs/remotes/')[1]
+                listing = self.repo.merged_cleanup_list()
+                self.assertEqual(next(row for row in listing['rows'] if row['ref'] == self.ref)['reason'], '')
+                plan = self.preview()
+                self.assertEqual((plan['base_ref'], plan['base']), ('refs/remotes/origin/master', self.incoming))
+                result = self.repo.cleanup_merged_branch(plan['plan'], True)
+                self.assertEqual((result['status'], result['released'], result['deleted']), ('succeeded', True, True), result)
+                self.assertFalse(wt.exists())
+                self.assertFalse(any(ref['ref'] == self.ref for ref in self.repo.refs()))
+                self.assertEqual(git(self.path, 'for-each-ref', 'refs/remotes/')[1], remote_refs)
+                self.assertEqual(self.repo.snapshot(self.target), before)
 
     def test_environment_sentry_pinned_and_launch_branches_are_protected(self):
-        for branch in ('master', 'main', 'pre', 'test', 'M-sentry错误修复', 'feature/SENTRY-log'):
+        for branch in ('main', 'pre', 'test', 'M-sentry错误修复', 'feature/SENTRY-log'):
             self.cmd('branch', branch, 'incoming')
             with self.subTest(branch=branch), self.assertRaisesRegex(GuardError, '环境分支和 Sentry'):
                 self.repo.preview_merged_cleanup('refs/heads/' + branch, True)
+        self.cmd('branch', 'master', self.base)
+        self.assertEqual(self.repo.preview_merged_cleanup('refs/heads/master')['branch'], 'master')
         self.pinned.return_value = [self.ref]
         with self.assertRaisesRegex(GuardError, '常用分支'):
             self.preview(True)
@@ -156,20 +173,11 @@ class MergedCleanupChecks(unittest.TestCase):
         wt = self.worktree()
         outside = Path(self.temp.name) / 'outside.secret'
         outside.write_text('external content')
-        ignored = wt / 'local.secret'
-        kind = '链接'
-        try:
-            ignored.symlink_to(outside)
-        except OSError as error:
-            if getattr(error, 'winerror', None) != 1314:
-                raise
-            # Keep testing the second confirmation on Windows without symlink privileges.
-            ignored.write_text('local content')
-            kind = '文件'
+        (wt / 'link.secret').symlink_to(outside)
         with self.assertRaisesRegex(GuardError, '忽略文件'):
             self.preview()
         plan = self.preview(True)
-        self.assertEqual(plan['ignored'], [{'path': ignored.name, 'kind': kind, 'count': 1}])
+        self.assertEqual(plan['ignored'], [{'path': 'link.secret', 'kind': '链接', 'count': 1}])
         with self.assertRaisesRegex(GuardError, '二次确认'):
             self.repo.cleanup_merged_branch(plan['plan'], True, False)
         self.assertTrue(wt.exists())
@@ -205,11 +213,51 @@ class MergedCleanupChecks(unittest.TestCase):
     def test_failed_deletion_reports_completed_release_and_retains_branch(self):
         wt = self.worktree()
         plan = self.preview()
-        with patch.object(self.repo, 'delete_branch', side_effect=GuardError('fixture: branch locked')):
+
+        def locked_delete(path, *args, **kwargs):
+            if args[:2] == ('branch', '-D'):
+                raise GuardError('fixture: branch locked')
+            return git(path, *args, **kwargs)
+
+        with patch('server.git', side_effect=locked_delete):
             result = self.repo.cleanup_merged_branch(plan['plan'], True)
         self.assertEqual((result['status'], result['released'], result['deleted']), ('failed', True, False))
+        self.assertEqual(result['error'], 'fixture: branch locked')
         self.assertFalse(wt.exists())
         self.assertEqual(self.cmd('rev-parse', self.ref), self.incoming)
+
+    def test_changes_during_release_retain_branch_before_deletion(self):
+        for change in ('base', 'tip', 'launch', 'worktree'):
+            with self.subTest(change=change):
+                self.cmd('update-ref', 'refs/remotes/origin/master', self.incoming)
+                self.cmd('update-ref', self.ref, self.incoming)
+                self.cmd('update-ref', 'refs/heads/target', self.base)
+                wt = self.worktree()
+                plan = self.preview()
+                release = self.repo.release_worktree
+
+                def release_then_change(*args, **kwargs):
+                    result = release(*args, **kwargs)
+                    if change == 'base':
+                        self.cmd('update-ref', 'refs/remotes/origin/master', self.base)
+                    elif change == 'tip':
+                        self.cmd('update-ref', self.ref, self.base)
+                    elif change == 'launch':
+                        self.cmd('update-ref', 'refs/heads/target', self.incoming)
+                    else:
+                        self.worktree()
+                    return result
+
+                with patch.object(self.repo, 'release_worktree', side_effect=release_then_change):
+                    result = self.repo.cleanup_merged_branch(plan['plan'], True)
+                self.assertEqual((result['status'], result['released'], result['deleted']), ('failed', True, False))
+                self.assertTrue(result['error'])
+                expected_tip = self.base if change == 'tip' else self.incoming
+                self.assertEqual(self.cmd('rev-parse', self.ref), expected_tip)
+                if change == 'worktree':
+                    self.assertTrue(wt.is_dir())
+                else:
+                    self.assertFalse(wt.exists())
 
 
 class MergedCleanupRequestChecks(unittest.TestCase):

@@ -81,7 +81,7 @@ class ReleaseChecks(unittest.TestCase):
                 elif change != 'head':
                     (self.wt / ('keep.secret' if change == 'ignored' else 'new.txt')).unlink()
 
-    def test_main_startup_detached_and_master_are_blocked(self):
+    def test_main_startup_and_detached_are_blocked_while_master_can_release(self):
         with self.assertRaisesRegex(GuardError, '主工作区'):
             self.repo.preview_release(self.target)
         with self.assertRaisesRegex(GuardError, '启动目录'):
@@ -90,8 +90,10 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(GuardError, '分离 HEAD'):
             self.preview()
         git(self.wt, 'checkout', '-b', 'master')
-        with self.assertRaisesRegex(GuardError, 'master'):
-            self.preview()
+        refs = self.cmd('show-ref')
+        self.repo.release_worktree(self.preview()['plan'])
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(self.cmd('show-ref'), refs)
 
     def test_hidden_index_changes_are_blocked(self):
         git(self.wt, 'update-index', '--assume-unchanged', 'common.txt')

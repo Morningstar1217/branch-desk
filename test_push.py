@@ -90,7 +90,7 @@ class PushChecks(unittest.TestCase):
         self.f.commit('fix: local change')
         with self.assertRaisesRegex(GuardError,'已变化'):self.repo.push(plan['plan'])
 
-    def test_dirty_merge_master_detached_and_wrong_upstream_are_rejected(self):
+    def test_dirty_detached_and_wrong_upstream_are_rejected(self):
         before=self.remote_refs()
         (self.f.path/'keep.txt').write_text('keep')
         with self.assertRaises(GuardError):self.repo.preview_push(self.path)
@@ -98,10 +98,29 @@ class PushChecks(unittest.TestCase):
         self.f.cmd('branch','--set-upstream-to=origin/incoming','target')
         with self.assertRaisesRegex(GuardError,'同名'):self.repo.preview_push(self.path)
         self.f.cmd('checkout','-b','master')
-        with self.assertRaisesRegex(GuardError,'master'):self.repo.preview_push(self.path)
+        self.assertEqual(self.repo.preview_push(self.path)['ref'], 'refs/heads/master')
         self.f.cmd('checkout','--detach')
         with self.assertRaisesRegex(GuardError,'分离'):self.repo.preview_push(self.path)
         self.assertEqual(self.remote_refs(),before)
+
+    def test_master_push_uses_same_name_remote_and_runs_hooks(self):
+        self.f.cmd('branch', '-m', 'master')
+        self.f.cmd('branch', '--unset-upstream')
+        hooks = Path(self.f.temp.name) / 'master-hooks'
+        hooks.mkdir()
+        marker = hooks / 'ran'
+        hook = hooks / 'pre-push'
+        hook.write_text('#!/bin/sh\ntouch "' + str(marker) + '"\n')
+        hook.chmod(0o755)
+        self.f.cmd('config', 'core.hooksPath', str(hooks))
+        plan = self.repo.preview_push(self.path)
+        self.assertEqual(plan['ref'], 'refs/heads/master')
+        self.assertFalse(marker.exists())
+        result = self.repo.push(plan['plan'])
+        self.assertTrue(marker.exists())
+        self.assertEqual(result['state']['upstream'], 'refs/remotes/origin/master')
+        self.assertIn(self.head + ' refs/heads/master', self.remote_refs())
+        self.assertIn(self.f.base + ' refs/heads/target', self.remote_refs())
 
     def test_mirror_unsafe_refspec_and_multiple_push_urls_are_rejected(self):
         for key,value in [('remote.origin.mirror','true'),('remote.origin.push','HEAD:refs/heads/master')]:

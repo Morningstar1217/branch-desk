@@ -6,9 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import threading
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
+from workbench_runtime import process_alive as runtime_process_alive
 from worktree_services import (WorktreeServices, backend_origin, free_port, service_options,
                                validate_service_config, probe_backend, lan_ipv4_addresses, lan_service_urls,
                                group_processes, launch_config, lsof_records,
@@ -425,6 +427,32 @@ class ServiceLifecycleTests(unittest.TestCase):
         self.popen.assert_not_called()
 
 
+class ProcessLivenessTests(unittest.TestCase):
+    def test_posix_zombie_is_exited_but_live_and_unreadable_processes_are_preserved(self):
+        for result, alive in ((command_result('Z\n'), False), (command_result('Z+\n'), False),
+                              (command_result('Ss\n'), True), (command_result(), True),
+                              (command_result(returncode=1), True),
+                              (command_result('Z\n', stderr='permission denied'), True)):
+            with self.subTest(result=result), patch('workbench_runtime.platform.IS_WINDOWS', False), \
+                    patch('workbench_runtime.os.kill') as probe, \
+                    patch('workbench_runtime.subprocess.run', return_value=result):
+                self.assertEqual(runtime_process_alive(400), alive)
+                probe.assert_called_once_with(400, 0)
+
+    def test_missing_permission_denied_and_failed_state_reads_remain_safe(self):
+        for error, alive in ((ProcessLookupError(), False), (PermissionError(), True)):
+            with self.subTest(error=error), patch('workbench_runtime.platform.IS_WINDOWS', False), \
+                    patch('workbench_runtime.os.kill', side_effect=error), \
+                    patch('workbench_runtime.subprocess.run') as query:
+                self.assertEqual(runtime_process_alive(400), alive)
+                query.assert_not_called()
+        for error in (OSError(), subprocess.TimeoutExpired('ps', 2)):
+            with self.subTest(error=error), patch('workbench_runtime.platform.IS_WINDOWS', False), \
+                    patch('workbench_runtime.os.kill'), \
+                    patch('workbench_runtime.subprocess.run', side_effect=error):
+                self.assertTrue(runtime_process_alive(400))
+
+
 class ServiceStopTests(unittest.TestCase):
     def setUp(self):
         ServiceLifecycleTests.setUp(self)
@@ -495,6 +523,24 @@ class ServiceStopTests(unittest.TestCase):
         self.assertEqual(state['status'], 'stopping')
         self.assertIn('不会强制结束', state['error'])
         self.signal.assert_called_once()
+        self.popen.assert_not_called()
+
+    def test_exited_zombie_clears_stopping_and_preserves_a_new_service(self):
+        for processes, expected in (([], 'stopped'), ([dict(pid=401, cwd=self.path, ports=[8082])], 'running')):
+            with self.subTest(expected=expected):
+                self.manager = WorktreeServices(self.repo)
+                self.inventory.return_value = [dict(pid=400, cwd=self.path, ports=[8081])]
+                self.alive.side_effect = None
+                preview = self.manager.preview_stop(self.data)
+                self.manager.stop(dict(plan=preview['plan'], confirmed=True))
+                self.inventory.return_value = processes
+                self.alive.side_effect = runtime_process_alive
+                with patch('workbench_runtime.platform.IS_WINDOWS', False), \
+                        patch('workbench_runtime.subprocess.run', return_value=command_result('Z\n')):
+                    state = self.manager.status()['items'][self.path]
+                self.assertEqual(state['status'], expected)
+                self.assertEqual(state['pids'], [row['pid'] for row in processes])
+                self.assertNotIn(self.path, self.manager.stopping)
         self.popen.assert_not_called()
 
     def test_managed_intentional_stop_does_not_become_failed_after_exit(self):

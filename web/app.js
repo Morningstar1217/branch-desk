@@ -101,6 +101,8 @@ createApp({
     let quickVersion = 0, attentionVersion = 0, navigationStopped = false;
     const overview = ref({ root: '', worktrees: [], refs: [], branches: [] });
     const services = ref({}), servicesLoading = ref(false), servicesWarning = ref('');
+    const branchTests = ref({});
+    const testingRunning = computed(() => Object.values(branchTests.value).some(item => item.status === 'running'));
     const serviceDialog = ref(null), serviceTarget = ref(null), serviceBackendUrl = ref(''), serviceIssue = ref('');
     const serviceSubmitting = ref(false), serviceAction = ref('');
     const projects = ref([]), currentProjectId = ref(''), defaultProjectId = ref('');
@@ -193,14 +195,15 @@ createApp({
       '请核对未提交改动、忽略文件的实际类型（目录、文件或符号链接）、嵌套工作区及进程占用。' +
       '不要直接把 .aidp、.husky 或 node_modules 判断为可删除。列出需要保留或备份的内容、可清理内容及依据，等我确认后再操作。' : '');
     const batchRunning = ref(false);
-    const canPush = computed(() => !!state.value?.branch && state.value.branch !== 'master' &&
+    const canPush = computed(() => !!state.value?.branch &&
       state.value.upstream_ok !== false && !state.value.status && !state.value.operations?.length && !resolving.value && !batchRunning.value);
     const canCommit = computed(() => !!state.value?.branch &&
       state.value.upstream_ok !== false && state.value.operations?.length === 1 &&
       state.value.operations[0] === 'MERGE_HEAD' && !state.value.conflicts?.length && !resolving.value && !batchRunning.value);
-    const canCommitCurrent = computed(() => !!state.value?.branch &&
+    const canReviewCurrent = computed(() => !!state.value?.branch &&
       state.value.upstream_ok !== false && !state.value.operations?.length && !state.value.conflicts?.length &&
-      !!state.value.status && !resolving.value && !batchRunning.value);
+      !resolving.value && !batchRunning.value);
+    const canCommitCurrent = computed(() => canReviewCurrent.value && !!state.value.status);
     const canConfirmCommit = computed(() => commitPreview.value?.mode === 'worktree' ? canCommitCurrent.value : canCommit.value);
     const busy = ref(false), busyLabel = ref('读取中'), tab = ref('patch');
     const selectableStageFiles = computed(() => commitPreview.value?.mode === 'select' ?
@@ -233,7 +236,7 @@ createApp({
     let activityTimer;
     const resolution = computed(() => {
       const value = state.value?.resolution;
-      return value?.status === 'failed' && value.kind !== 'repair' && !state.value.conflicts?.length &&
+      return value?.status === 'failed' && !['repair', 'update'].includes(value.kind) && !state.value.conflicts?.length &&
         state.value.operations?.length === 1 && state.value.operations[0] === 'MERGE_HEAD' ? null : value || null;
     });
     const previousResolution = computed(() => state.value?.resolution && !resolution.value ? state.value.resolution : null);
@@ -242,7 +245,7 @@ createApp({
       state.value.upstream_ok !== false && state.value.operations?.length === 1 &&
       state.value.operations[0] === 'MERGE_HEAD' && !!state.value.conflicts?.length &&
       !resolving.value && !batchRunning.value && !plan.value && !commitPreview.value && !pushPreview.value);
-    const navigationLocked = computed(() => serviceBusy.value || busy.value || batchRunning.value || resolving.value || scheduleLocked.value);
+    const navigationLocked = computed(() => testingRunning.value || serviceBusy.value || busy.value || batchRunning.value || resolving.value || scheduleLocked.value);
     const reloadLocked = computed(() => navigationLocked.value || servicesLoading.value || scheduleDirty.value || schedulePanel.value?.draftDirty || !!confirmation.value ||
       !!commitPreview.value || !!pushPreview.value || !!resolutionPreview.value);
     const projectSwitchLocked = computed(() => reloadLocked.value || !!plan.value || projectSettingsDirty.value);
@@ -443,13 +446,13 @@ createApp({
         if (!navigationStopped && root === overview.value.root) location.reload();
       });
     }
-    const operationLock = computed(() => busy.value ? busyLabel.value + '进行中' : batchRunning.value ? '批量任务正在执行' : resolving.value ? (resolution.value?.kind==='repair' ? '等待 Codex 修复结束' : '等待 Codex 冲突处理结束') : '');
+    const operationLock = computed(() => testingRunning.value ? '测试任务正在执行' : busy.value ? busyLabel.value + '进行中' : batchRunning.value ? '批量任务正在执行' : resolving.value ? ({ update: '等待 Codex 分叉更新处理结束', repair: '等待 Codex 修复结束' }[resolution.value?.kind] || '等待 Codex 冲突处理结束') : '');
     const mergeReason = computed(() => operationLock.value || (resolutionPreview.value ? '请先完成或取消冲突修复检查' : commitPreview.value ? '请先完成或取消提交预览' : pushPreview.value ? '请先完成或取消推送预览' : '') || state.value?.blocked || (!source.value ? '请先选择来源分支' : ''));
     const commitReason = computed(() => operationLock.value || (resolutionPreview.value ? '请先完成或取消冲突修复检查' : pushPreview.value ? '请先完成或取消推送预览' : '') || (!canCommit.value ? state.value?.blocked || '仅支持已解决冲突的待提交合并' : ''));
     const pushReason = computed(() => operationLock.value || (resolutionPreview.value ? '请先完成或取消冲突修复检查' : commitPreview.value ? '请先完成或取消提交预览' : plan.value ? '请先完成或关闭合并预览' : !canPush.value ? state.value?.blocked || '请先处理未提交改动或进行中的 Git 操作' : ''));
     const currentCommitReason = computed(() => operationLock.value ||
       (resolutionPreview.value ? '请先完成或取消冲突修复检查' : pushPreview.value ? '请先完成或取消推送预览' : plan.value ? '请先完成或关闭合并预览' :
-        !canCommitCurrent.value ? state.value?.operations?.length ? '请先完成进行中的 Git 操作；待提交合并使用下方合并提交入口' : state.value?.blocked || '当前分支没有待提交改动' : ''));
+        !canReviewCurrent.value ? state.value?.operations?.length ? '请先完成进行中的 Git 操作；待提交合并使用下方合并提交入口' : state.value?.blocked || '当前分支没有待提交改动' : ''));
     const primaryMergeAction = computed(() => plan.value || commitPreview.value || pushPreview.value || resolutionPreview.value || operationLock.value ? '' :
       !commitReason.value ? 'commit' : canPush.value && lastCommit.value === state.value?.head ? 'push' :
         !mergeReason.value ? 'merge' : !pushReason.value ? 'push' : '');
@@ -498,13 +501,13 @@ createApp({
       }
       const title = `相对 ${reference}：本地领先 ${sync.ahead} 个提交，落后 ${sync.behind} 个提交。`;
       if (sync.status === 'diverged') {
-        return { label: `已分叉 ↑${sync.ahead} ↓${sync.behind}`, tone: 'danger', title };
+        return { label: `↑${sync.ahead} ↓${sync.behind}`, tone: 'danger', title };
       }
       if (sync.status === 'behind') {
-        return { label: `未更新 ${sync.behind}`, tone: 'warning', title };
+        return { label: `↓${sync.behind}`, tone: 'warning', title };
       }
       if (sync.status === 'ahead') {
-        return { label: `未推送 ${sync.ahead}`, tone: 'ahead', title };
+        return { label: `↑${sync.ahead}`, tone: 'ahead', title };
       }
       return null;
     }
@@ -595,11 +598,12 @@ createApp({
       services.value = Object.fromEntries(overview.value.worktrees.filter(tree => tree.path && !tree.missing)
         .map(tree => [tree.path, normalizeService(value.items[tree.path], tree.path)]));
       servicesWarning.value = value.error || value.warning || '';
+      if (value.testing && typeof value.testing === 'object' && !Array.isArray(value.testing)) branchTests.value = value.testing;
     }
     function scheduleServicesPoll() {
       clearTimeout(servicesTimer);
       if (servicesMounted && !navigationStopped && document.visibilityState !== 'hidden' && overview.value.root) {
-        servicesTimer = setTimeout(refreshServices, Object.values(services.value).some(item => ['starting', 'stopping'].includes(item.status)) ? 2500 : 12000);
+        servicesTimer = setTimeout(refreshServices, testingRunning.value || Object.values(services.value).some(item => ['starting', 'stopping'].includes(item.status)) ? 2500 : 12000);
       }
     }
     async function refreshServices() {
@@ -752,10 +756,10 @@ createApp({
     const nextStep = computed(() => batchRunning.value ? '批量任务正在执行，可打开批量结果查看进度。' : resolving.value ? (resolution.value?.kind==='repair' ? '等待 Codex 修复结束，再从批量结果检查差异并继续。' : '等待 Codex 处理冲突，再检查暂存内容。') :
       resolutionPreview.value ? '审查冲突修复差异，确认后只暂存冲突文件，再检查并提交。' :
       state.value?.conflicts?.length ? '修复冲突后，点击“检查修复结果”审查并确认暂存。' : commitPreview.value?.mode === 'select' ? '选择需要暂存的文件，再审查本地提交。' : commitPreview.value ? '检查暂存内容与提交说明，再确认本地提交。' : canCommit.value ? '合并已完成，下一步检查暂存内容并提交。' :
-        canCommitCurrent.value ? '当前分支有未提交改动，可通过“提交当前分支”选择文件并检查提交。' : state.value?.blocked ? state.value.blocked : pushPreview.value ? '核对同名远端与待推送提交，再确认推送。' :
-          plan.value ? plan.value.count ? '审查来源变化，再确认合并方向。' : '来源已包含在目标中，可选择其他来源。' :
+        canCommitCurrent.value ? '当前分支有未提交改动，可通过“提交”选择文件并检查提交。' : state.value?.blocked ? state.value.blocked : pushPreview.value ? '核对同名远端与待推送提交，再确认推送。' :
+          plan.value ? '来源已包含在目标中，可选择其他来源。' :
             pushedHere.value ? '本次推送已回读核验，可选择下一个来源分支。' : lastCommit.value === state.value?.head ? '已创建本地提交，推送仍需单独预览确认。' :
-              state.value ? '选择来源分支，预览后再确认合并。' : '从分支总览选择接收代码的目标分支。');
+              state.value ? '选择来源分支后点击“合并”，完成后确认本地提交。' : '从分支总览选择接收代码的目标分支。');
     const sourceName = computed(() => overview.value.refs.find(r => r.ref === source.value)?.name || '');
     const sourceGroups = computed(() => ['refs/heads/', 'refs/remotes/'].map((prefix, i) => ({
       label: i ? '远端引用（本地缓存）' : '本地分支',
@@ -767,9 +771,10 @@ createApp({
     const sourceActiveId = computed(() => sourceOpen.value && sourceOptions.value[sourceActive.value]
       ? `source-option-${sourceActive.value}` : undefined);
     const resultTitle = computed(() => resolution.value
-      ? (resolution.value.kind==='repair'
-        ? { running: 'Codex 正在修复', succeeded: '修复任务结束，等待检查并继续', failed: '修复未完成，请检查' }
-        : { running: 'Codex 正在处理冲突', succeeded: '冲突已处理，等待检查与提交', failed: '自动处理未完成，请检查' })[resolution.value.status]
+      ? ({
+        update: { running: 'Codex 正在处理分叉更新', succeeded: '分叉更新已检查，等待审查与提交', failed: '分叉更新未完成，请检查' },
+        repair: { running: 'Codex 正在修复', succeeded: '修复任务结束，等待检查并继续', failed: '修复未完成，请检查' }
+      }[resolution.value.kind] || { running: 'Codex 正在处理冲突', succeeded: '冲突已处理，等待检查与提交', failed: '自动处理未完成，请检查' })[resolution.value.status]
       : canCommit.value ? '合并待提交，等待检查与提交' : ({ pending: '已合并，等待检查与提交', conflicts: '有冲突，需要人工处理', unchanged: '已经是最新，无需合并', failed: '合并未完成，请检查输出' })[result.value?.kind]);
     const resultDescription = computed(() => resolution.value ? resolution.value.summary : canCommit.value
       ? '当前 Git 冲突索引已清空，请检查暂存内容并提交本次合并。' : result.value?.kind === 'conflicts'
@@ -909,7 +914,7 @@ createApp({
       for (const id of new Set([...Object.keys(quickLinks.value), ...Object.keys(quickJobs.value)])) if (!tasks.has(id)) tasks.set(id, '需求 ' + id);
       for (const [id, title] of tasks) {
         const link = quickLinks.value[id];
-        const linked = link?.branch_ref && latest.branches.some(tree => tree.ref === link.branch_ref && tree.branch !== 'master' && !tree.missing);
+        const linked = link?.branch_ref && latest.branches.some(tree => tree.ref === link.branch_ref && !tree.missing);
         items.push({ key: 'task:' + id, type: 'task', work_item_id: id, ref: linked ? link.branch_ref : '', title,
           detail: id + (linked ? ' · 进入关联分支 ' + link.branch_ref.replace('refs/heads/', '') : ' · 在排期中查找 / 调整关联') });
         const job = quickJobs.value[id];
@@ -978,7 +983,7 @@ createApp({
         if (!current()) return;
         for (const [id, link] of Object.entries(links.items)) {
           if (!link.branch_ref) continue;
-          const tree = latest.branches.find(item => item.ref === link.branch_ref && item.ref.startsWith('refs/heads/') && item.branch !== 'master');
+          const tree = latest.branches.find(item => item.ref === link.branch_ref && item.ref.startsWith('refs/heads/'));
           const state = tree?.path && states.get(tree.path);
           if (!tree || tree.missing || state && state.branch !== tree.branch) rows.push({ key: 'association:' + id, type: 'task', work_item_id: id,
             title: scheduleTasks.value.find(task => task.work_item_id === id)?.name || '需求 ' + id,
@@ -1023,7 +1028,7 @@ createApp({
           const { latest, links } = await readUnlinkSnapshot(unlinkRoot, unlinkSpace);
           const localRefs = new Set(latest.branches.filter(row => row.ref.startsWith('refs/heads/')).map(row => row.ref));
           unlinkRows.value = Object.entries(links).filter(([, link]) => link.branch_ref?.startsWith('refs/heads/') &&
-            link.branch_ref !== 'refs/heads/master' && !localRefs.has(link.branch_ref)).map(([id, link]) => ({
+            !localRefs.has(link.branch_ref)).map(([id, link]) => ({
             work_item_id: id, title: taskLinkTitle(id), expected_ref: link.branch_ref
           }));
         } catch (e) { unlinkIssue.value = e.message; }
@@ -1193,7 +1198,7 @@ createApp({
       if (!sourceMenu.value?.contains(event.target)) closeSource();
     }
     function openSource() {
-      if (serviceBusy.value || busy.value || batchRunning.value || resolving.value || sourceOpen.value) return;
+      if (navigationLocked.value || sourceOpen.value) return;
       sourceSearch.value = ''; sourceOpen.value = true;
       sourceActive.value = Math.max(0, sourceOptions.value.findIndex(r => r.ref === source.value));
       nextTick(positionSource);
@@ -1206,16 +1211,21 @@ createApp({
       sourceOpen.value = false; sourceSearch.value = ''; sourceActive.value = -1;
     }
     function filterSource(value) {
+      if (navigationLocked.value) return;
       sourceOpen.value = true; sourceSearch.value = value; sourceActive.value = 0;
       nextTick(positionSource);
       scrollSource();
     }
     function chooseSource(value) {
-      if (!value || busy.value || resolving.value) return;
+      if (!value || navigationLocked.value) return;
       source.value = value.ref; closeSource();
     }
+    function clearSource() {
+      if (navigationLocked.value) return;
+      source.value = ''; closeSource();
+    }
     function sourceKeydown(event) {
-      if (event.isComposing || busy.value || resolving.value) return;
+      if (event.isComposing || navigationLocked.value) return;
       if (event.key === 'Escape') { closeSource(); return; }
       if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
       event.preventDefault();
@@ -1238,7 +1248,7 @@ createApp({
       }, body: JSON.stringify(data), signal });
       const value = await response.json();
       if (value?.history_warning) historyWarning.value = value.history_warning;
-      if (!response.ok && response.status === 404 && route === 'branch/update') {
+      if (!response.ok && response.status === 404 && ['branch/update', 'merge/prepare'].includes(route)) {
         throw new Error('当前工作台后台版本较旧，暂不支持更新分支。请先重启后台，再重新连接工作台；本次未更新分支。');
       }
       if (!response.ok) throw new Error(value.error || '请求失败');
@@ -1314,7 +1324,7 @@ createApp({
       if (refs.length > 30) { bulkCleanupIssue.value = '每批最多 30 项，请缩小搜索范围或手动勾选。'; return; }
       bulkCleanupSelected.value = refs;
     }
-    function openBulkCleanup(mode, selectedRefs = [], discardIgnored = false) {
+    function openBulkCleanup(mode, selectedRefs = [], discardIgnored = mode === 'merged') {
       if (navigationLocked.value || !['release', 'delete', 'merged'].includes(mode)) return;
       if (plan.value || commitPreview.value || pushPreview.value || resolutionPreview.value) {
         showError('请先完成或关闭当前 Git 预览，再打开批量清理。'); return;
@@ -1337,7 +1347,7 @@ createApp({
           }
           bulkCleanupRows.value = (latest.branches || []).filter(tree => tree.ref?.startsWith('refs/heads/')).map(tree => {
             const occupied = latest.worktrees.filter(item => item.branch === tree.branch);
-            const reason = !tree.branch || tree.branch === 'master' ? '受保护分支或分离 HEAD' :
+            const reason = !tree.branch ? '分离 HEAD' :
               tree.path === latest.root || occupied.some(item => item.path === latest.root) ? '主工作区或启动工作区' :
               preferences.value.pinned.includes(tree.ref) ? '常用目标，请在单项操作中处理' :
               mode === 'delete' ? (tree.path || occupied.length ? '先释放对应 worktree，再重新检查删除' : '') :
@@ -1573,8 +1583,31 @@ createApp({
         showMessage(`已在 Codex 打开「${tree.branch}」的新对话，提示已预填。`);
       });
     }
+    function branchTestFor(tree) {
+      if (!tree?.path || !tree.branch) return null;
+      const task = branchTests.value[tree.path];
+      return task?.branch === tree.branch ? task : null;
+    }
+    const canTestBranch = tree => !!tree?.branch && !tree.missing && registeredServiceTree(tree) && !isBackendService.value &&
+      serviceOptions.value.supported !== false && !navigationLocked.value && !servicesLoading.value &&
+      !confirmation.value && !plan.value && !commitPreview.value && !pushPreview.value && !resolutionPreview.value;
+    function testBranch(tree) {
+      if (!canTestBranch(tree)) return;
+      const root = overview.value.root;
+      return run('测试', async () => {
+        const value = await navigationRead('testing/start', { path: tree.path, branch: tree.branch });
+        if (navigationStopped || overview.value.root !== root) return;
+        if (value?.path !== tree.path || value.branch !== tree.branch || !['running', 'finished', 'failed'].includes(value.status)) {
+          throw new Error('测试任务与当前工作区不一致，请刷新列表后核对。');
+        }
+        branchTests.value = { ...branchTests.value, [tree.path]: value };
+        expandedBranch.value = treeKey(tree);
+        showMessage(value.summary, value.status === 'failed' ? 'error' : 'success');
+        await refreshServices();
+      });
+    }
     const canUpdateBranch = tree => !!tree?.path && !!tree.branch && !tree.missing &&
-      (!isBackendService.value || tree.branch !== 'master' && !sharedBackendActive.value && !servicesLoading.value) &&
+      (!isBackendService.value || !sharedBackendActive.value && !servicesLoading.value) &&
       !navigationLocked.value && !confirmation.value && !plan.value && !commitPreview.value && !pushPreview.value && !resolutionPreview.value;
     async function updateBranch(tree) {
       if (!canUpdateBranch(tree)) return;
@@ -1583,16 +1616,16 @@ createApp({
       await run('检查分支更新条件', async () => {
         const current = await api('status', { path: tree.path });
         if (current.branch !== tree.branch) throw new Error('工作区分支已变化，请刷新列表后重试。');
-        if (current.branch === 'master' && current.update_blocked === undefined) {
-          throw new Error('当前后台尚未加载本地 master 更新支持，请先重启后台并重新连接工作台。');
-        }
         const reason = current.update_blocked ?? current.blocked;
         if (reason) throw new Error(reason);
         target = current;
       });
       if (!target || navigationStopped || !canUpdateBranch(tree) || overview.value.root !== root) return;
+      const updateRule = target.branch === 'master'
+        ? '仅快进更新。本地有未提交改动或历史已分叉时停止。'
+        : '可快进时直接更新；历史分叉时保留双方提交，由 Codex 检查合并及处理冲突，结果待审查提交。本地有未提交改动时停止。';
       if (!await confirmAction({ title: '更新当前分支', confirmLabel: '确认更新',
-        message: `分支：${target.branch}\n工作区：${target.path}\n从 origin/${target.branch} 拉取最新提交，仅快进更新。本地有未提交改动或历史已分叉时停止；本地领先的提交会保留，不会自动推送。` })) return;
+        message: `分支：${target.branch}\n工作区：${target.path}\n从 origin/${target.branch} 拉取最新提交，${updateRule}本地领先的提交会保留。提交与推送另行确认。` })) return;
       if (navigationStopped || !canUpdateBranch(tree) || overview.value.root !== root) return;
       return run('更新当前分支', async () => {
         let value;
@@ -1602,11 +1635,23 @@ createApp({
           try { await loadOverview(); } catch { /* Preserve the update error; never retry automatically. */ }
           throw e;
         }
-        if (path.value === target.path) {
+        if (value.status === 'codex') {
+          if (activeTask.value?.branch !== target.branch) activeTask.value = null;
+          path.value = target.path; state.value = value.state;
+          source.value = ''; plan.value = null; lastCommit.value = null; lastPush.value = null;
+          result.value = { kind: value.kind, output: value.output };
+          await showReview();
+          rememberTarget();
+        } else if (path.value === target.path) {
           state.value = value.state; result.value = null; lastCommit.value = null; lastPush.value = null;
         }
         try { await loadOverview(); }
-        catch (e) { throw new Error(`分支更新已完成，列表刷新失败：${e.message}。请刷新列表核对状态。`); }
+        catch (e) { throw new Error(`${value.status === 'codex' ? '分叉更新已进入合并处理' : '分支更新已完成'}，列表刷新失败：${e.message}。请刷新列表核对状态。`); }
+        if (value.status === 'codex') {
+          const task = state.value?.resolution;
+          showMessage(task?.summary || '分叉更新已交由 Codex 处理，请查看当前工作区状态。', task?.status === 'failed' ? 'error' : 'success');
+          return;
+        }
         showMessage(value.status === 'updated' ? `已更新 ${target.branch}，与 origin 同名分支同步。` :
           value.status === 'ahead' ? `${target.branch} 本地领先远端，无需拉取；本地提交已保留。` : `${target.branch} 已与 origin 同名分支一致。`);
       });
@@ -1642,7 +1687,7 @@ createApp({
         overview.value = await api('overview');
         await showReview();
         rememberTarget();
-        showMessage('目标 worktree 已准备，可选择来源分支并预览合并。');
+        showMessage('目标 worktree 已准备，可选择来源分支并合并。');
       });
     }
     async function mergeRelease(tasks) {
@@ -1667,7 +1712,7 @@ createApp({
       if (latest.root !== root) throw new Error('当前仓库已变化，请刷新后重新选择。');
       for (const task of tasks) {
         if (links.items[task.work_item_id]?.branch_ref !== task.ref) throw new Error('需求 ' + task.work_item_id + ' 的关联已变化，请刷新排期后重新选择。');
-        if (!latest.branches.some(branch => branch.ref === task.ref && !['master', 'pre'].includes(branch.branch))) {
+        if (!latest.branches.some(branch => branch.ref === task.ref && branch.branch !== 'pre')) {
           throw new Error('需求 ' + task.work_item_id + ' 的来源分支不可用，请修改关联后重新选择。');
         }
       }
@@ -1698,7 +1743,7 @@ createApp({
         if (!link?.branch_ref || link.branch_ref !== task.ref) throw new Error('任务关联已变化，请返回排期重新选择。');
         const latest = await api('overview');
         if (overview.value.root && latest.root !== overview.value.root) throw new Error('当前仓库已变化，请刷新后重新选择。');
-        const branch = latest.branches.find(item => item.ref === link.branch_ref && item.ref.startsWith('refs/heads/') && item.branch !== 'master');
+        const branch = latest.branches.find(item => item.ref === link.branch_ref && item.ref.startsWith('refs/heads/'));
         if (!branch) throw new Error('关联的本地分支已不存在，请在排期中修改关联。');
         const current = branch.path && !branch.missing ? await api('status', { path: branch.path }) : null;
         if (current && (current.path !== branch.path || current.branch !== branch.branch)) throw new Error('工作区上的分支已变化，请刷新后重新选择。');
@@ -1710,7 +1755,7 @@ createApp({
         else { mergePane.value = 'overview'; expandedBranch.value = treeKey(branch); }
         activeTask.value = { ...task, branch: branch.branch, url: link.status === 'running' ? '' : link.thread_url };
         saveWorkspace();
-        showMessage(current ? '已读取关联分支状态，选择来源后可预览差异。' :
+        showMessage(current ? '已读取关联分支状态，选择来源后可合并。' :
           '已定位关联分支。当前没有可用工作区，请点击“进入合并”并确认准备工作区。');
       });
     }
@@ -1719,6 +1764,9 @@ createApp({
         plan.value = null; commitPreview.value = null; pushPreview.value = null; resolutionPreview.value = null;
         state.value = await api('status', { path: path.value });
         if (result.value) result.value.state = state.value;
+        if (result.value?.singleMerge && state.value.resolution?.status === 'succeeded' && canCommit.value) {
+          await loadCommitPreview('merge', true);
+        }
       });
     }
     async function pollResolution() {
@@ -1735,6 +1783,9 @@ createApp({
           const text = '读取 Codex 状态失败：' + e.message;
           if (error.value !== text) showError(text);
         }
+        if (result.value?.singleMerge && state.value?.resolution?.status === 'succeeded' && canCommit.value) {
+          await previewCommit(true);
+        }
       }
       if (path.value === selected && resolving.value) pollTimer = setTimeout(pollResolution, 2500);
     }
@@ -1747,41 +1798,101 @@ createApp({
     async function confirmResolution() {
       if (!canReviewResolution.value || busy.value || !resolutionPreview.value) return;
       const reviewed = resolutionPreview.value;
-      if (!await confirmAction({ title: '确认暂存冲突文件', confirmLabel: '确认暂存冲突文件',
+      if (!result.value?.singleMerge && !await confirmAction({ title: '确认暂存冲突文件', confirmLabel: '确认暂存冲突文件',
         message: `将审查后的 ${reviewed.files.length} 个冲突文件暂存到 ${reviewed.branch}？\n目录：${reviewed.path}\n只暂存本次预览列出的冲突文件，保留其他改动及合并状态；不会提交或推送。` })) return;
       if (navigationStopped || busy.value || !canReviewResolution.value || resolutionPreview.value !== reviewed || path.value !== reviewed.path) return;
       return run('暂存已检查的冲突文件', async () => {
         resolutionPreview.value = null;
         try {
           const value = await api('conflicts/resolve', { plan: reviewed.plan, confirmed: true });
-          state.value = value.state; result.value = { kind: 'pending', state: value.state, output: value.summary };
+          state.value = value.state; result.value = { ...result.value, kind: 'pending', state: value.state, output: value.summary };
           showMessage(value.summary);
         } catch (e) {
           try { state.value = await api('status', { path: path.value }); } catch { /* Preserve the staging error; never retry automatically. */ }
           throw e;
         }
+        if (result.value.singleMerge && canCommit.value) await loadCommitPreview('merge', true);
       });
     }
-    function preview() {
-      if (mergeReason.value || plan.value) return;
-      return run('生成合并预览', async () => {
-        plan.value = null; result.value = null; commitPreview.value = null; pushPreview.value = null;
-        const value = await api('preview', { path: path.value, ref: source.value });
-        state.value = value.state; plan.value = value; tab.value = 'patch';
-      });
+    async function prepareMerge(sources, targets) {
+      let prepared;
+      try {
+        prepared = await api('merge/prepare', { sources, targets });
+      } catch (e) {
+        try { await loadOverview(); } catch { /* Preserve the update error and any completed updates. */ }
+        throw e;
+      }
+      fetchedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      try { await loadOverview(); }
+      catch (e) {
+        if (prepared.status === 'codex') {
+          showError(`分叉更新已进入合并处理，列表刷新失败：${e.message}。请刷新列表核对状态。`);
+          return prepared;
+        }
+        try { if (path.value) state.value = await api('status', { path: path.value }); } catch { /* Keep the refresh error. */ }
+        throw e;
+      }
+      if (prepared.status === 'ready' && typeof prepared.preparation !== 'string') throw new Error('分支更新结果未确认，请刷新后重试。');
+      if (!['ready', 'codex'].includes(prepared.status)) throw new Error('分支更新结果未确认，请刷新后重试。');
+      return prepared;
+    }
+    async function reviewUpdate(value, sources = []) {
+      closeSource(); plan.value = null; commitPreview.value = null; pushPreview.value = null; resolutionPreview.value = null;
+      path.value = value.state.path; state.value = value.state;
+      source.value = sources.length === 1 ? sources[0] : '';
+      lastCommit.value = null; lastPush.value = null;
+      result.value = { kind: value.kind, output: value.output, state: value.state };
+      if (activeTask.value?.branch !== value.state.branch) activeTask.value = null;
+      await showReview();
+      rememberTarget();
     }
     function merge() {
-      if (!plan.value?.count || !state.value || state.value.blocked || busy.value || batchRunning.value || resolving.value) return;
-      return run('执行合并', async () => {
-        const id = plan.value.plan; plan.value = null; commitPreview.value = null; pushPreview.value = null;
-        try {
-          result.value = await api('merge', { plan: id });
-          state.value = result.value.state;
-        } catch (e) {
-          try { state.value = await api('status', { path: path.value }); } catch { /* Keep the original failure visible. */ }
-          throw e;
-        }
-      });
+      if (!state.value || mergeReason.value || plan.value) return;
+      const selection = { source: source.value, path: path.value, branch: state.value.branch };
+      return run('更新分支并合并', () => prepareAndMerge(selection));
+    }
+    async function prepareAndMerge(selection) {
+      const { source: selected, path: target, branch } = selection;
+      plan.value = null; result.value = null;
+      const prepared = await prepareMerge([selected], ['refs/heads/' + branch]);
+      if (prepared.status === 'codex') {
+        await reviewUpdate(prepared, [selected]);
+        result.value.singleMerge = true;
+        result.value.resumeMerge = selection;
+        if (resolution.value?.status === 'succeeded' && canCommit.value) await loadCommitPreview('merge', true);
+        return;
+      }
+      const value = await api('preview', { path: target, ref: selected, preparation: prepared.preparation });
+      state.value = value.state;
+      if (state.value.blocked) throw new Error(state.value.blocked);
+      if (!value.count) {
+        plan.value = value; tab.value = 'patch';
+        return;
+      }
+      busyLabel.value = '执行合并';
+      try {
+        result.value = { ...await api('merge', { plan: value.plan }), singleMerge: true };
+        state.value = result.value.state;
+      } catch (e) {
+        try { state.value = await api('status', { path: target }); } catch { /* Keep the original failure visible. */ }
+        throw e;
+      }
+      if (result.value.kind === 'pending' && canCommit.value) await loadCommitPreview('merge', true);
+    }
+    function cancelCommitPreview() {
+      commitPreview.value = null;
+      if (result.value) {
+        result.value.singleMerge = false;
+        result.value.resumeMerge = null;
+      }
+    }
+    async function loadCommitPreview(mode, reset) {
+      busyLabel.value = '预览暂存提交';
+      const data = { path: path.value };
+      if (mode === 'worktree') data.mode = mode;
+      if (!reset) data.message = commitMessage.value;
+      const value = await api('commit/preview', data);
+      commitMessage.value = value.message; commitPreview.value = value; pushPreview.value = null; plan.value = null;
     }
     function reviewCurrentChanges(refresh = false) {
       if (currentCommitReason.value || commitPreview.value && !refresh) return;
@@ -1802,7 +1913,7 @@ createApp({
       });
     }
     function stageCurrentFiles() {
-      if (busy.value || currentCommitReason.value || commitPreview.value?.mode !== 'select') return;
+      if (busy.value || !canCommitCurrent.value || currentCommitReason.value || commitPreview.value?.mode !== 'select') return;
       return run('暂存所选文件并预览提交', async () => {
         const selected = commitPreview.value;
         try {
@@ -1819,19 +1930,14 @@ createApp({
     function previewCommit(reset = false) {
       const mode = commitPreview.value?.mode === 'worktree' ? 'worktree' : 'merge';
       if (mode === 'worktree' ? !canCommitCurrent.value || currentCommitReason.value : !canCommit.value || commitReason.value) return;
-      return run('预览暂存提交', async () => {
-        const data = { path: path.value };
-        if (mode === 'worktree') data.mode = mode;
-        if (!reset) data.message = commitMessage.value;
-        const value = await api('commit/preview', data);
-        commitMessage.value = value.message; commitPreview.value = value; pushPreview.value = null; plan.value = null;
-      });
+      return run('预览暂存提交', () => loadCommitPreview(mode, reset));
     }
     function commitMerge() {
       if (!canConfirmCommit.value || !commitPreview.value || commitPreview.value.mode === 'select' || busy.value ||
           commitMessage.value.trim() !== commitPreview.value.message) return;
       return run(commitPreview.value.mode === 'worktree' ? '提交当前分支（执行项目 hooks）' : '提交本次合并（执行项目 hooks）', async () => {
         const id = commitPreview.value.plan; commitPreview.value = null; pushPreview.value = null;
+        const resume = result.value?.resumeMerge;
         try {
           const value = await api('commit', { plan: id });
           state.value = value.state; plan.value = null; result.value = null;
@@ -1841,6 +1947,11 @@ createApp({
         } catch (e) {
           try { state.value = await api('status', { path: path.value }); } catch { /* Preserve the original commit error. */ }
           throw e;
+        }
+        if (resume && !navigationStopped && resume.path === path.value && resume.path === state.value.path &&
+            resume.branch === state.value.branch && resume.source === source.value && !state.value.blocked) {
+          busyLabel.value = '更新分支并合并';
+          await prepareAndMerge(resume);
         }
       });
     }
@@ -1871,7 +1982,10 @@ createApp({
     watch([() => state.value?.branch, () => state.value?.conflicts?.join('\0'), () => state.value?.operations?.join('\0'), resolving, batchRunning], () => { resolutionPreview.value = null; });
     watch(path, () => { commitPreview.value = null; pushPreview.value = null; lastPush.value = null; lastCommit.value = null; });
     watch(() => state.value?.branch, branch => { if (branch && activeTask.value && activeTask.value.branch !== branch) activeTask.value = null; });
-    watch(source, () => { plan.value = null; });
+    watch(source, selected => {
+      plan.value = null;
+      if (result.value?.resumeMerge && result.value.resumeMerge.source !== selected) result.value.resumeMerge = null;
+    });
     watch(quickSearch, () => { quickActive.value = 0; });
     watch(view, async current => {
       if (current !== 'merge') closeSource();
@@ -1928,6 +2042,7 @@ createApp({
       resume, restoreWorkspace, dismissResume, storageWarning, workspaceNotice, historyDialog, historyOpen, historyBusy, historyItems, historyWarning, historyError, openHistory, historyClosed, loadHistory, operationName, historyStatus, historyTime, resolutionLabel,
       confirmationDialog, confirmation, confirmAction, finishConfirmation, branchDeleteForce,
       servicesLoading, servicesWarning, serviceBusy, serviceDialog, serviceTarget, serviceBackendUrl, serviceIssue, serviceSubmitting, servicePendingLabel, currentService,
+      branchTestFor, canTestBranch, testBranch, testingRunning, validSession,
       serviceFor, serviceLabel, serviceBackendLabel, serviceAddressKnown, servicePortUrl, serviceLanUrls, canStartService, canStopService, refreshServices, openService, startService, stopService, copyServiceLog, copyServiceAddress,
       selectableStageFiles, selectedStageCount, allStageFilesSelected, toggleAllStageFiles,
       schedulePanel, batchDialog, mergeRelease, scheduleDirty, switchView, pageBuild, availableBuild, reloadLocked, checkVersion, reloadWorkbench,
@@ -1948,7 +2063,7 @@ createApp({
       unlinkDialog, unlinkRows, unlinkSelected, unlinkSearch, unlinkVisible, unlinkPreview, unlinkResults, unlinkIssue, unlinkStatus,
       openUnlink, closeUnlink, selectVisibleUnlinks, previewUnlink, executeUnlink, resetUnlinkPreview,
       filteredTrees, branchGroups, treeFilter, preferences, preferencesSaving, preferencesLoaded, isPinned, treeKey, branchName, branchNumber, branchSyncTag, pinBranch, copyPath,
-      workspaceStatus, nextStep, fetchedAt, pushedHere, sourceName, sourceGroups, openSource, closeSource, filterSource, chooseSource, sourceKeydown,
-      resultTitle, resultDescription, refresh, batchFinished, fetchRemote, restartWorkbench, openBranchConversation, canUpdateBranch, updateBranch, selectTree, selectTarget, refreshStatus, preview, merge, previewCommit, commitMerge, previewPush, pushBranch };
+      workspaceStatus, nextStep, fetchedAt, pushedHere, sourceName, sourceGroups, openSource, closeSource, filterSource, chooseSource, clearSource, sourceKeydown,
+      resultTitle, resultDescription, refresh, batchFinished, prepareMerge, reviewUpdate, fetchRemote, restartWorkbench, openBranchConversation, canUpdateBranch, updateBranch, selectTree, selectTarget, refreshStatus, merge, cancelCommitPreview, previewCommit, commitMerge, previewPush, pushBranch };
   }
 }).mount('#app');

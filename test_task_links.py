@@ -141,7 +141,7 @@ class TaskRequestChecks(unittest.TestCase):
 
     def test_explicit_confirm_local_ref_and_stale_update_guards(self):
         data = dict(work_item_id='123', ref='refs/heads/topic', expected_ref='', confirmed=True)
-        for change in (dict(confirmed=False), dict(ref='refs/heads/master'), dict(ref='refs/remotes/origin/topic'),
+        for change in (dict(confirmed=False), dict(ref='refs/remotes/origin/topic'),
                        dict(ref='refs/heads/missing'), dict(work_item_id='../bad')):
             self.assertEqual(self.request({**data, **change})[0], 400)
         self.assertEqual(self.request(data, token='wrong')[0], 400)
@@ -149,6 +149,10 @@ class TaskRequestChecks(unittest.TestCase):
         self.assertEqual(self.request(data)[0], 200)
         self.assertEqual(self.request({**data, 'ref': ''})[0], 400)
         self.assertEqual(self.request({**data, 'ref': '', 'expected_ref': 'refs/heads/topic'})[0], 200)
+        self.assertEqual(self.history.tasks()['123']['branch_ref'], '')
+        self.assertEqual(self.request({**data, 'ref': 'refs/heads/master'})[0], 200)
+        self.assertEqual(self.history.tasks()['123']['branch_ref'], 'refs/heads/master')
+        self.assertEqual(self.request({**data, 'ref': '', 'expected_ref': 'refs/heads/master'})[0], 200)
         self.assertEqual(self.history.tasks()['123']['branch_ref'], '')
 
     def test_read_remains_available_during_batch_but_binding_is_blocked(self):
@@ -186,7 +190,7 @@ class TaskRequestChecks(unittest.TestCase):
         item = dict(work_item_id='123', expected_ref='refs/heads/deleted')
         data = dict(space_id='62983005bc43adc6923d707d', confirmed=True, missing_only=True, items=[item])
         for changes in [dict(confirmed=False), dict(space_id='other'), dict(items=[]), dict(items=[item, item]),
-                        dict(missing_only='true'), dict(items=[item, dict(work_item_id='124', expected_ref='refs/heads/master')]),
+                        dict(missing_only='true'), dict(items=[item, dict(work_item_id='124', expected_ref='refs/remotes/origin/master')]),
                         dict(items=[item] * 101)]:
             with self.subTest(changes=changes):
                 self.assertEqual(self.request({**data, **changes}, route='task-links/unbind')[0], 400)

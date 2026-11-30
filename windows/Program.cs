@@ -59,6 +59,7 @@ internal sealed class DeskWindow : Form
         if (loaded || web?.CoreWebView2 == null) return;
         web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new {
             type = "state", busy, message, error, selectedId,
+            version = typeof(DeskWindow).Assembly.GetName().Version?.ToString(),
             projects = projects.Select(p => new { id = p.Id, name = p.Name, path = p.Path })
         }));
     }

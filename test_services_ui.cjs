@@ -12,7 +12,8 @@ function fixture() {
   const trees = [{ path: '/fixture', branch: 'master' }, { path: '/fixture/task', branch: 'M-task' }];
   const overview = { root: '/fixture', worktrees: trees, refs: [], branches: trees.map(tree => ({ ...tree, ref: 'refs/heads/' + tree.branch })) };
   const state = { items: Object.fromEntries(trees.map(tree => [tree.path, { status: 'stopped', ports: [] }])), statusError: '', startError: '', statusHold: null, startHold: null,
-    stopPreviewError: '', stopError: '', stopPreviewHold: null, stopHold: null, stopPreview: null, stopStatus: 'stopping' };
+    stopPreviewError: '', stopError: '', stopPreviewHold: null, stopHold: null, stopPreview: null, stopStatus: 'stopping',
+    testing: {}, testingHold: null, testingError: '', testingResult: null };
   let timerId = 0, ui;
   const context = vm.createContext({ console, Intl, Date, URL, AbortController,
     location: { hash: '', pathname: '/' },
@@ -29,7 +30,12 @@ function fixture() {
       else if (route === 'services/status') {
         if (state.statusHold) await state.statusHold;
         if (state.statusError) throw Error(state.statusError);
-        value = { items: plain(state.items), error: '' };
+        value = { items: plain(state.items), error: '', testing: plain(state.testing) };
+      } else if (route === 'testing/start') {
+        if (state.testingHold) await state.testingHold;
+        if (state.testingError) throw Error(state.testingError);
+        value = state.testingResult || { ...payload, status: 'running', summary: '正在检查分支服务…', url: '' };
+        state.testing[payload.path] = plain(value);
       } else if (route === 'services/start/preview') {
         if (state.startError) throw Error(state.startError);
         value = { plan: 'backend-start-plan', path: payload.path, branch: payload.branch, settings: { mode: 'test', port: 8185, java_home: '', config_file: '' } };
@@ -77,6 +83,84 @@ function fixture() {
 let checks = 0;
 async function check(name, run) { const f = fixture(); try { await run(f); checks++; console.log('ok - ' + name); } finally { f.close(); } }
 (async () => {
+  await check('rendered branch action invokes testing and shows its pending state', async f => {
+    await f.ready();
+    const html = read('index.html'), start = html.indexOf('<td class="branch-actions-cell"');
+    const cell = html.slice(start, html.indexOf('</td>', start) + 5);
+    const render = f.vue.compile(`<table><tbody><tr>${cell}</tr></tbody></table>`, { decodeEntities: value => value });
+    const bindings = f.vue.proxyRefs({ ...f.ui, w: f.trees[1] });
+    function findButton(node) {
+      if (node?.type === 'button' && node.props?.['aria-label'] === '测试 M-task') return node;
+      for (const child of Array.isArray(node?.children) ? node.children : []) {
+        const found = findButton(child); if (found) return found;
+      }
+      return null;
+    }
+    let button = findButton(render(bindings, []));
+    assert(button); assert.equal(button.children, '测试'); assert.equal(button.props.disabled, false);
+    await button.props.onClick();
+    button = findButton(render(bindings, []));
+    assert.equal(button.children, '测试中…'); assert.equal(button.props.disabled, true);
+    assert.equal(f.calls.filter(call => call.route === 'testing/start').length, 1);
+  });
+  await check('test button dispatches the exact branch once and locks service mutations', async f => {
+    await f.ready();
+    const tree = f.trees[1];
+    const pending = deferred(); f.state.testingHold = pending.promise;
+    const first = f.ui.testBranch(tree);
+    await f.settle();
+    await f.ui.testBranch(tree);
+    assert.equal(f.calls.filter(call => call.route === 'testing/start').length, 1);
+    pending.resolve(); await first;
+    assert.deepEqual(plain(f.calls.find(call => call.route === 'testing/start').payload), { path: tree.path, branch: tree.branch });
+    assert.equal(f.ui.branchTestFor(tree).status, 'running');
+    assert.equal(f.ui.testingRunning.value, true);
+    assert.equal(f.ui.canStartService(tree), false);
+    assert.equal(f.ui.canTestBranch(tree), false);
+    assert(!f.calls.some(call => ['services/start', 'codex/new'].includes(call.route)));
+  });
+  await check('test status polling unlocks after incomplete results and preserves the real session', async f => {
+    await f.ready(); const tree = f.trees[1];
+    f.state.items[tree.path] = { status: 'running', ports: [8081] };
+    await f.ui.testBranch(tree);
+    f.state.testing[tree.path] = { path: tree.path, branch: tree.branch, status: 'finished', result_status: 'incomplete', url: 'codex://threads/test-result', summary: '验收未完成' };
+    await f.ui.refreshServices();
+    assert.equal(f.ui.testingRunning.value, false);
+    assert.equal(f.ui.canTestBranch(tree), true);
+    assert.equal(f.ui.branchTestFor(tree).result_status, 'incomplete');
+    assert.equal(f.ui.validSession(f.ui.branchTestFor(tree).url), true);
+    assert.equal(f.ui.validSession('javascript:alert(1)'), false);
+    assert.equal(f.ui.branchTestFor({ ...tree, branch: 'changed' }), null);
+  });
+  await check('test action rejects missing worktrees backend projects and open previews', async f => {
+    await f.ready(); const tree = f.trees[1];
+    for (const invalid of [{ branch: 'remote-only' }, { ...tree, missing: true }, { ...tree, branch: '' }, { ...tree, branch: 'changed' }]) {
+      assert.equal(f.ui.canTestBranch(invalid), false); await f.ui.testBranch(invalid);
+    }
+    f.ui.serviceOptions.value = { kind: 'backend', supported: true };
+    assert.equal(f.ui.canTestBranch(tree), false); await f.ui.testBranch(tree);
+    f.ui.serviceOptions.value = { supported: false };
+    assert.equal(f.ui.canTestBranch(tree), false); await f.ui.testBranch(tree);
+    f.ui.serviceOptions.value = { supported: true }; f.ui.plan.value = { id: 'preview' };
+    assert.equal(f.ui.canTestBranch(tree), false); await f.ui.testBranch(tree);
+    assert(!f.calls.some(call => call.route === 'testing/start'));
+  });
+  await check('failed test requests do not invent running state or retry automatically', async f => {
+    await f.ready(); const tree = f.trees[1]; f.state.testingError = '测试 skill 不存在';
+    await f.ui.testBranch(tree);
+    assert.equal(f.ui.branchTestFor(tree), null);
+    assert.equal(f.ui.testingRunning.value, false);
+    assert.equal(f.ui.serviceFor(tree).status, 'stopped');
+    assert.equal(f.calls.filter(call => call.route === 'testing/start').length, 1);
+    assert.match(f.ui.error.value, /测试 skill 不存在/);
+  });
+  await check('mismatched testing response is rejected', async f => {
+    await f.ready(); const tree = f.trees[1];
+    f.state.testingResult = { path: '/wrong', branch: tree.branch, status: 'running' };
+    await f.ui.testBranch(tree);
+    assert.equal(f.ui.branchTestFor(tree), null);
+    assert.match(f.ui.error.value, /与当前工作区不一致/);
+  });
   await check('template compiles and table service controls remain independent of review navigation', async f => {
     const html = read('index.html'), errors = [];
     f.vue.compile(html.slice(html.indexOf('<div id="app"'), html.indexOf('<noscript>')), { decodeEntities: value => value, onError: error => errors.push(error.message) });
@@ -300,12 +384,13 @@ async function check(name, run) { const f = fixture(); try { await run(f); check
     await f.ready(); f.ui.serviceOptions.value = { kind: 'backend', supported: true };
     assert.equal(f.ui.canStartService(f.trees[1]), false);
     assert.equal(f.ui.canUpdateBranch(f.trees[1]), false);
+    assert.equal(f.ui.canUpdateBranch(f.trees[0]), false);
     await f.ui.openService(f.trees[1], true);
     assert(!f.calls.some(call => call.route === 'services/start/preview'));
     f.state.items[f.trees[0].path] = { status: 'stopped', ports: [] };
     await f.ui.refreshServices();
     assert.equal(f.ui.canStartService(f.trees[1]), true);
-    assert.equal(f.ui.canUpdateBranch(f.trees[0]), false);
+    assert.equal(f.ui.canUpdateBranch(f.trees[0]), true);
     f.ui.serviceOptions.value = { kind: 'frontend', supported: true };
     f.state.items[f.trees[0].path] = { status: 'running', ports: [8080] };
     await f.ui.refreshServices();

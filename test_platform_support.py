@@ -1,4 +1,4 @@
-"""Windows safety boundaries exercised without starting services or native UI."""
+"""Local platform behavior exercised without starting services or native UI."""
 import io
 import json
 from pathlib import Path
@@ -11,12 +11,29 @@ from server import Handler
 from windows.bridge import main as bridge_main
 
 
+class LocalSkillChecks(unittest.TestCase):
+    def test_uses_user_skills_then_configured_home_then_legacy_home(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            configured = home / 'custom codex'
+            roots = (home / '.agents', configured, home / '.codex')
+            paths = [root / 'skills/dev-command-workflow/SKILL.md' for root in roots]
+            for path in paths:
+                path.parent.mkdir(parents=True)
+                path.write_text('# fixture')
+            with patch.object(Path, 'home', return_value=home), patch.dict('os.environ', CODEX_HOME=str(configured)):
+                for path in paths:
+                    with self.subTest(root=path.parent.parent):
+                        self.assertEqual(platform.local_skill('dev-command-workflow'), path)
+                        path.unlink()
+
+
 class WindowsPlatformChecks(unittest.TestCase):
     def test_acl_rejects_public_grants_other_owner_and_reparse_points(self):
         sid = 'S-1-5-21-100-200-300-1001'
         cases = [
             (f'O:{sid}D:PAI(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', True),
-            (f'O:{sid}D:PAI(A;OICI;FA;;;{sid})(A;OICI;FA;;;OW)', True),
+            (f'O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;OW)(A;;FA;;;S-1-3-4)', True),
             (f'O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;WD)', False),
             (f'O:BAD:(A;;FA;;;{sid})', False),
             (f'O:{sid}', False),

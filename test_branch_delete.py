@@ -48,7 +48,7 @@ class BranchDeleteChecks(unittest.TestCase):
         with self.assertRaisesRegex(GuardError, '失效'):
             self.repo.delete_branch(plan['plan'], True)
 
-    def test_unmerged_master_checked_out_and_nonlocal_are_protected(self):
+    def test_unmerged_checked_out_and_nonlocal_are_protected_including_master(self):
         before = self.cmd('show-ref')
         with self.assertRaisesRegex(GuardError, '未合入'):
             self.preview()
@@ -59,8 +59,12 @@ class BranchDeleteChecks(unittest.TestCase):
                 self.repo.preview_branch_delete(ref)
         self.assertEqual(self.cmd('show-ref'), before)
         self.cmd('branch', 'master', 'incoming')
-        with self.assertRaisesRegex(GuardError, 'master'):
+        with self.assertRaisesRegex(GuardError, '未合入'):
             self.repo.preview_branch_delete('refs/heads/master')
+        self.merged()
+        plan = self.repo.preview_branch_delete('refs/heads/master')
+        self.repo.delete_branch(plan['plan'], True)
+        self.assertNotIn('refs/heads/master', self.cmd('show-ref'))
 
     def test_preview_rechecks_branch_tip_and_new_worktree_occupation(self):
         self.merged()
@@ -177,9 +181,12 @@ class ForceBranchDeleteChecks(unittest.TestCase):
             self.repo.delete_branch(plan['plan'], True)
         self.assertEqual(self.cmd('rev-parse', 'incoming'), self.incoming)
 
-    def test_force_still_protects_master_current_nonlocal_and_missing_worktree(self):
+    def test_force_allows_master_and_protects_current_nonlocal_and_missing_worktree(self):
         self.cmd('branch', 'master', 'incoming')
-        for ref, reason in [('refs/heads/master', 'master'), ('refs/heads/target', '占用'),
+        plan = self.repo.preview_branch_delete('refs/heads/master', force=True)
+        self.repo.delete_branch(plan['plan'], True)
+        self.assertNotIn('refs/heads/master', self.cmd('show-ref'))
+        for ref, reason in [('refs/heads/target', '占用'),
                             ('refs/remotes/origin/incoming', '本地分支')]:
             with self.subTest(ref=ref), self.assertRaisesRegex(GuardError, reason):
                 self.repo.preview_branch_delete(ref, force=True)

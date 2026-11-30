@@ -11,6 +11,25 @@ import sys
 IS_WINDOWS = sys.platform == 'win32'
 
 
+def local_skill(name):
+    """Find a readable local skill independently of the target worktree."""
+    home = Path.home()
+    roots = [home / '.agents']
+    configured_home = os.environ.get('CODEX_HOME')
+    if configured_home and Path(configured_home).is_absolute():
+        roots.append(Path(configured_home))
+    roots.append(home / '.codex')
+    candidates = [root / 'skills' / name / 'SKILL.md' for root in dict.fromkeys(roots)]
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(candidate, os.R_OK):
+                return candidate
+        except OSError:
+            continue
+    checked = '、'.join(map(str, candidates))
+    raise ValueError(f'未找到可读取的 {name} skill，已检查：{checked}')
+
+
 def user_root():
     if IS_WINDOWS:
         base = os.environ.get('LOCALAPPDATA')

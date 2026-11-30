@@ -49,14 +49,17 @@ if 'app-server' in args:
 root = pathlib.Path(args[args.index('-C') + 1])
 prompt = sys.stdin.read()
 pathlib.Path(__file__).with_name('invocation.json').write_text(json.dumps({'args':args,'prompt':prompt}))
+pathlib.Path(__file__).with_name('candidate.txt').write_text((root/'common.txt').read_text())
 mode = pathlib.Path(__file__).with_name('mode.txt').read_text()
 print(json.dumps({'type':'thread.started','thread_id':'fixture-thread'}), flush=True)
 if mode == 'sleep': time.sleep(60)
 if mode == 'error':
     print(json.dumps({'type':'turn.failed'}), flush=True)
     sys.exit(1)
-if mode != 'blocked':
+if mode not in ('blocked', 'review'):
     (root/'common.txt').write_text('target content\\nsource content\\n')
+if mode == 'test-conflict':
+    (root/'regression.spec.cjs').write_text('checks.target();\\nchecks.source();\\n')
 if mode == 'markers':
     (root/'common.txt').write_text('<<<<<<< target\\ntarget content\\n=======\\nsource content\\n>>>>>>> source\\n')
 if mode == 'outside': (root/'incoming.txt').write_text('unexpected outside edit')
@@ -87,11 +90,13 @@ if mode == 'linger': time.sleep(.3)
         self.which_patch = patch("conflict_resolver.shutil.which", return_value=str(fake))
         self.which_patch.start()
         self.addCleanup(self.which_patch.stop)
-        self.skill = Path(self.fixture.temp.name) / 'SKILL.md'
+        self.skill_home = Path(self.fixture.temp.name) / 'skill-home'
+        self.skill = self.skill_home / '.agents/skills/dev-command-workflow/SKILL.md'
+        self.skill.parent.mkdir(parents=True)
         self.skill.write_text('Fixture conflict workflow: compare both sides and preserve behavior.\n')
-        self.skill_patch = patch('conflict_resolver.CONFLICT_SKILL', self.skill)
-        self.skill_patch.start()
-        self.addCleanup(self.skill_patch.stop)
+        for setting in (patch('pathlib.Path.home', return_value=self.skill_home), patch.dict('os.environ', CODEX_HOME='')):
+            setting.start()
+            self.addCleanup(setting.stop)
         f = self.fixture
         f.cmd("checkout", "incoming")
         (f.path / "common.txt").write_text("source content\n")
@@ -120,6 +125,68 @@ if mode == 'linger': time.sleep(.3)
         job = self.resolver.status(self.fixture.target)
         self.assertNotEqual(job["status"], "running")
         return job
+
+    def update(self, mode='resolved', source=None):
+        f = self.fixture
+        source = source or f.cmd('rev-parse', 'incoming')
+        remote = f.local_origin()
+        self.resolver.git(f.target, '--git-dir', str(remote), 'update-ref', 'refs/heads/target', source)
+        f.cmd('update-ref', 'refs/remotes/origin/target', self.head)
+        f.cmd('branch', '--set-upstream-to=origin/target', 'target')
+        self.mode_file.write_text(mode)
+        self.update_source = source
+        self.update_remote = remote
+        return f.repo.update_branch(f.target, 'target', self.head, True)
+
+    def test_diverged_update_resolves_conflicts_and_preserves_both_commit_histories(self):
+        result = self.update()
+        self.assertEqual((result['status'], result['kind']), ('codex', 'conflicts'))
+        job = self.finish()
+        f = self.fixture
+        self.assertEqual((job['kind'], job['status']), ('update', 'succeeded'), job['summary'])
+        self.assertEqual(f.cmd('rev-parse', 'HEAD'), self.head)
+        self.assertEqual(f.cmd('rev-parse', 'MERGE_HEAD'), self.update_source)
+        self.assertEqual(f.cmd('ls-files', '-u'), '')
+        self.assertEqual((f.path / 'common.txt').read_text(), 'target content\nsource content\n')
+        self.assertEqual(self.resolver.git(f.target, '--git-dir', str(self.update_remote), 'rev-parse', 'target')[1].strip(), self.update_source)
+        invocation = json.loads((self.mode_file.parent / 'invocation.json').read_text())
+        self.assertIn('更新 origin 同名分支', invocation['prompt'])
+        self.assertIn(str(self.skill), invocation['prompt'])
+        self.open_app.assert_called_once_with('codex://threads/fixture-thread')
+
+    def test_diverged_update_without_text_conflicts_runs_read_only_codex_review(self):
+        result = self.update(mode='review', source=self.fixture.incoming)
+        index = self.fixture.cmd('ls-files', '--stage')
+        self.assertEqual((result['status'], result['kind']), ('codex', 'pending'))
+        job = self.finish()
+        f = self.fixture
+        self.assertEqual(job['status'], 'succeeded', job['summary'])
+        self.assertIn('分叉更新已通过 Codex 检查', job['summary'])
+        self.assertEqual(f.cmd('rev-parse', 'HEAD'), self.head)
+        self.assertEqual(f.cmd('rev-parse', 'MERGE_HEAD'), f.incoming)
+        self.assertEqual(f.cmd('ls-files', '--stage'), index)
+        self.assertEqual((f.path / 'common.txt').read_text(), 'target content\n')
+        self.assertEqual((f.path / 'incoming.txt').read_text(), 'incoming\n')
+        invocation = json.loads((self.mode_file.parent / 'invocation.json').read_text())
+        self.assertIn('只做只读检查', invocation['prompt'])
+        self.assertIn(str(self.skill), invocation['prompt'])
+
+    def test_codex_review_changes_are_detected_and_left_for_inspection(self):
+        self.update(source=self.fixture.incoming)
+        job = self.finish()
+        self.assertEqual(job['status'], 'failed')
+        self.assertIn('范围外', job['summary'])
+        self.assertEqual(self.fixture.cmd('rev-parse', 'HEAD'), self.head)
+        self.assertEqual(self.fixture.cmd('show', ':common.txt'), 'target content')
+        self.assertEqual((self.fixture.path / 'common.txt').read_text(), 'target content\nsource content\n')
+
+    def test_blocked_codex_update_keeps_the_pending_merge_and_session(self):
+        self.update(mode='blocked', source=self.fixture.incoming)
+        job = self.finish()
+        self.assertEqual((job['status'], job['summary']), ('failed', 'fixture blocked'))
+        self.assertEqual(job['url'], 'codex://threads/fixture-thread')
+        self.assertEqual(self.fixture.cmd('rev-parse', 'HEAD'), self.head)
+        self.assertEqual(self.fixture.cmd('rev-parse', 'MERGE_HEAD'), self.fixture.incoming)
 
     def test_automatic_handoff_uses_exact_worktree_and_stages_only_conflicts(self):
         self.merge()
@@ -151,10 +218,117 @@ if mode == 'linger': time.sleep(.3)
         self.assertTrue((directory / 'report.md').read_text().startswith('冲突已处理'))
         self.assertEqual(json.loads((directory / 'result.json').read_text())['status'], 'resolved')
 
+    def test_existing_cjs_conflict_uses_the_original_merge_authorization(self):
+        f = self.fixture
+        name = 'regression.spec.cjs'
+        f.cmd('checkout', 'incoming')
+        (f.path / name).write_text('checks.source();\n')
+        f.commit('incoming regression')
+        f.cmd('checkout', 'target')
+        (f.path / name).write_text('checks.target();\n')
+        f.commit('target regression')
+
+        self.merge('test-conflict')
+        job = self.finish()
+        self.assertEqual(job['status'], 'succeeded', job['summary'])
+        self.assertEqual(f.cmd('ls-files', '-u'), '')
+        self.assertEqual(f.cmd('show', ':' + name), 'checks.target();\nchecks.source();')
+        directory = Path(job['logs'])
+        context = json.loads((directory / 'context.json').read_text())
+        self.assertEqual(context['conflicts'], ['common.txt', name])
+        invocation = json.loads(self.mode_file.with_name('invocation.json').read_text())
+        self.assertIn('已有测试源码（包括 .cjs）可沿用本轮冲突授权', invocation['prompt'])
+        self.assertIn('不新增测试、不改清单外测试', invocation['prompt'])
+
     def test_master_conflicts_follow_the_same_review_and_staging_flow(self):
         self.fixture.cmd('branch', '-m', 'master')
         self.test_automatic_handoff_uses_exact_worktree_and_stages_only_conflicts()
         self.assertEqual(self.fixture.repo.snapshot(self.fixture.target)['branch'], 'master')
+
+    def test_verified_resolution_is_reused_as_candidate_and_checked_again(self):
+        f = self.fixture
+        config = f.cmd('config', '--local', '--list')
+        self.merge()
+        self.assertEqual(self.finish()['status'], 'succeeded')
+        self.assertEqual(f.cmd('config', '--local', '--list'), config)
+        f.cmd('merge', '--abort')
+        # Even a user's auto-staging preference must leave this candidate for review.
+        f.cmd('config', 'rerere.autoupdate', 'true')
+
+        result = self.merge('blocked')
+        job = self.finish()
+
+        self.assertEqual(job['status'], 'failed')
+        self.assertEqual(result['reused'], 1)
+        self.assertEqual(job['reused'], 1)
+        self.assertTrue(f.cmd('ls-files', '-u'))
+        self.assertEqual(f.cmd('rev-parse', 'HEAD'), self.head)
+        self.assertEqual((self.mode_file.parent / 'candidate.txt').read_text(), 'target content\nsource content\n')
+        invocation = json.loads((self.mode_file.parent / 'invocation.json').read_text())
+        self.assertIn('历史解法', invocation['prompt'])
+        self.assertIn('重新核对', invocation['prompt'])
+
+    def test_failed_validation_does_not_teach_unchecked_resolution(self):
+        self.merge('outside')
+        self.assertEqual(self.finish()['status'], 'failed')
+        self.fixture.cmd('restore', '--worktree', '--', 'incoming.txt')
+        self.fixture.cmd('merge', '--abort')
+
+        self.merge('blocked')
+        self.assertEqual(self.finish()['status'], 'failed')
+        self.assertIn('<<<<<<<', (self.mode_file.parent / 'candidate.txt').read_text())
+        self.assertEqual(self.resolver.status(self.fixture.target)['reused'], 0)
+
+    def test_confirmed_manual_resolution_is_reused_by_the_next_merge(self):
+        self.merge('blocked')
+        self.finish()
+        f = self.fixture
+        (f.path / 'common.txt').write_text('target content\nsource content\n')
+        preview = f.repo.preview_resolution(f.target)
+        result = f.repo.confirm_resolution(preview['plan'], True)
+        self.assertEqual(result['state']['conflicts'], [])
+        f.cmd('merge', '--abort')
+
+        self.merge('blocked')
+        self.assertEqual(self.finish()['reused'], 1)
+        self.assertEqual((self.mode_file.parent / 'candidate.txt').read_text(), 'target content\nsource content\n')
+
+    def test_manual_confirmation_preserves_unrelated_unstaged_edits_and_skips_recording(self):
+        self.merge('blocked')
+        self.finish()
+        f = self.fixture
+        (f.path / 'common.txt').write_text('target content\nsource content\n')
+        (f.path / 'incoming.txt').write_text('user edit\n')
+        preview = f.repo.preview_resolution(f.target)
+        result = f.repo.confirm_resolution(preview['plan'], True)
+
+        self.assertEqual(result['state']['conflicts'], [])
+        self.assertIn('历史解法记录已跳过', result['summary'])
+        self.assertEqual((f.path / 'incoming.txt').read_text(), 'user edit\n')
+        self.assertEqual(f.cmd('show', ':incoming.txt'), 'incoming')
+        f.cmd('restore', '--worktree', '--', 'incoming.txt')
+        f.cmd('merge', '--abort')
+        self.merge('blocked')
+        self.assertEqual(self.finish()['reused'], 0)
+        self.assertIn('<<<<<<<', (self.mode_file.parent / 'candidate.txt').read_text())
+
+    def test_cache_recording_failure_keeps_reviewed_files_staged_and_reports_warning(self):
+        real_git = self.resolver.git
+
+        def unavailable(path, *args, **kwargs):
+            if args[-1] == 'rerere':
+                raise ValueError('fixture cache unavailable')
+            return real_git(path, *args, **kwargs)
+
+        with patch.object(self.resolver, 'git', side_effect=unavailable):
+            self.merge()
+            job = self.finish()
+
+        self.assertEqual(job['status'], 'succeeded', job['summary'])
+        self.assertIn('历史解法未能记录', job['warning'])
+        self.assertEqual(self.fixture.cmd('ls-files', '-u'), '')
+        self.assertEqual(self.fixture.cmd('show', ':common.txt'), 'target content\nsource content')
+        self.assertEqual(self.fixture.cmd('rev-parse', 'HEAD'), self.head)
 
     def test_invalid_report_or_machine_status_never_stages(self):
         for mode in ('missing-result', 'invalid-result', 'invalid-status', 'extra-result',
@@ -173,12 +347,15 @@ if mode == 'linger': time.sleep(.3)
                     case.doCleanups()
 
     def test_missing_conflict_skill_does_not_start_agent_or_stage(self):
-        with patch('conflict_resolver.CONFLICT_SKILL', Path(self.fixture.temp.name) / 'missing-skill.md'):
-            self.merge()
-            job = self.finish()
+        self.skill.unlink()
+        self.merge()
+        job = self.finish()
         self.assertEqual(job['status'], 'failed')
         self.assertIn('dev-command-workflow skill', job['summary'])
+        self.assertIn(str(self.skill), job['summary'])
+        self.assertIn(str(self.skill_home / '.codex/skills/dev-command-workflow/SKILL.md'), job['summary'])
         self.assertIsNone(self.resolver.jobs[self.fixture.target]['process'])
+        self.assertFalse(self.mode_file.with_name('invocation.json').exists())
         self.assertTrue(self.fixture.cmd('ls-files', '-u'))
         self.open_app.assert_not_called()
 
@@ -244,8 +421,12 @@ if mode == 'linger': time.sleep(.3)
         self.assertEqual(job['warning'], '')
         self.assertTrue(self.fixture.cmd('ls-files', '-u'))
         invocation = json.loads(self.mode_file.with_name('invocation.json').read_text())
+        self.assertIn(str(self.skill), invocation['prompt'])
         self.assertNotIn('立即将标题', invocation['prompt'])
         self.assertIn('本轮聊天标题由工作台在 CLI 完全退出后', invocation['prompt'])
+        context = json.loads((Path(job['logs']) / 'context.json').read_text())
+        self.assertEqual(context['conflicts'], ['common.txt'])
+        self.assertIn('同时列在 conflicts 和 files 中的已有测试源码', invocation['prompt'])
         shutil.rmtree(previous['logs'])
 
     def test_master_repair_can_be_reviewed_and_staged_without_committing(self):
