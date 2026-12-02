@@ -296,6 +296,64 @@ class ConflictBatchChecks(unittest.TestCase):
         self.assertEqual(f.cmd('rev-parse', 'HEAD'), self.fixture.head)
         self.assertTrue(f.cmd('ls-files', '-u'))
 
+    def test_review_extra_file_and_continue_original_batch(self):
+        self.fixture.mode_file.write_text('outside-tracked')
+        f = self.fixture.fixture
+        f.cmd('checkout', '-b', 'follow-up', f.base)
+        (f.path / 'follow-up.txt').write_text('next merge\n')
+        f.commit('follow-up source')
+        f.cmd('checkout', 'target')
+        plan = self.batch.preview(dict(mode='all-in',
+            sources=['refs/heads/incoming', 'refs/heads/follow-up'], targets=['refs/heads/target']))
+        self.batch.start(plan['plan'], True)
+        self.batch.worker.join(timeout=50)
+        result = self.batch.status()
+        self.assertEqual([row['status'] for row in result['rows']], ['failed', 'pending'], result)
+        self.assertTrue(result['rows'][0]['recoverable'], result)
+        before = f.cmd('ls-files', '--stage')
+
+        review = self.batch.preview_resume(result['id'], 0)
+        self.assertEqual(review['additional'], ['.gitignore'])
+        self.assertIn('+*.local', review['additional_patch'])
+        self.assertEqual(review['remaining'], 2)
+        self.assertEqual(f.cmd('ls-files', '--stage'), before)
+        with self.assertRaisesRegex(ValueError, '请确认'):
+            self.batch.resume(review['plan'])
+        self.assertEqual(f.cmd('ls-files', '--stage'), before)
+
+        extra = f.path / '.gitignore'
+        extra.write_text('*.secret\n*.different\n')
+        with self.assertRaisesRegex(ValueError, '预览后内容已变化'):
+            self.batch.resume(review['plan'], True)
+        self.assertEqual(f.cmd('ls-files', '--stage'), before)
+        self.assertEqual(f.cmd('rev-parse', 'HEAD'), self.fixture.head)
+        untracked = f.path / 'untracked.txt'
+        untracked.write_text('keep me\n')
+        with self.assertRaisesRegex(ValueError, '未跟踪文件'):
+            self.batch.preview_resume(result['id'], 0)
+        untracked.unlink()
+        f.cmd('config', 'user.name', 'changed')
+        with self.assertRaisesRegex(ValueError, 'Git 配置'):
+            self.batch.preview_resume(result['id'], 0)
+        f.cmd('config', 'user.name', 'Merge Test')
+
+        review = self.batch.preview_resume(result['id'], 0)
+        f.cmd('add', '--', '.gitignore')
+        with self.assertRaisesRegex(ValueError, '范围外的索引'):
+            self.batch.resume(review['plan'], True)
+        self.assertEqual(f.cmd('rev-parse', 'HEAD'), self.fixture.head)
+        self.assertTrue(f.cmd('ls-files', '-u'))
+        f.cmd('restore', '--staged', '--', '.gitignore')
+
+        review = self.batch.preview_resume(result['id'], 0)
+        self.batch.resume(review['plan'], True)
+        self.batch.worker.join(timeout=50)
+        final = self.batch.status()
+        self.assertEqual(final['status'], 'succeeded', final)
+        self.assertEqual(f.cmd('show', final['rows'][0]['commit'] + ':.gitignore'), '*.secret\n*.different')
+        self.assertEqual(f.cmd('show', 'HEAD:follow-up.txt'), 'next merge')
+        self.assertEqual(f.cmd('status', '--porcelain'), '')
+
 
     def sync_plan(self, peers):
         f = self.fixture.fixture
@@ -341,15 +399,19 @@ class ConflictBatchChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '全部完成'):
             self.batch.preview_push(result['id'])
 
-        (Path(result['rows'][1]['path']) / 'common.txt').write_text('resolved peer\n')
+        peer = Path(result['rows'][1]['path'])
+        (peer / 'common.txt').write_text('resolved peer\n')
+        (peer / '.gitignore').write_text('*.secret\n*.peer\n')
         review = self.batch.preview_resume(result['id'], 1)
         self.assertEqual((review['branch'], review['remaining']), ('peer', 1))
-        self.batch.resume(review['plan'])
+        self.assertEqual(review['additional'], ['.gitignore'])
+        self.batch.resume(review['plan'], True)
         self.batch.worker.join(timeout=45)
         result = self.batch.status()
         self.assertEqual([row['status'] for row in result['rows']], ['failed', 'succeeded', 'succeeded'], result)
         self.assertTrue(result['rows'][0]['recoverable'])
         self.assertEqual(f.cmd('show', 'peer:common.txt'), 'resolved peer')
+        self.assertEqual(f.cmd('show', 'peer:.gitignore'), '*.secret\n*.peer')
 
     def test_hook_rejection_starts_bounded_codex_repair_and_awaits_review(self):
         f = self.fixture.fixture

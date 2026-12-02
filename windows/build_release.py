@@ -3,13 +3,14 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 import shutil
 import subprocess
 import zipfile
 
-VERSION = '2026.11.27.3'
+VERSION = '2026.12.1.26'
 PYTHON_ARCHIVE = 'python-3.14.10-embed-amd64.zip'
 PSUTIL_ARCHIVE = 'psutil-7.2.2-cp37-abi3-win_amd64.whl'
 EXPECTED = {
@@ -72,6 +73,11 @@ def stage(args):
     unpack(args.downloads / PYTHON_ARCHIVE, destination / 'python')
     unpack(args.downloads / PSUTIL_ARCHIVE, destination / 'python/Lib/site-packages')
     (destination / 'python/python314._pth').write_text('python314.zip\n.\nLib/site-packages\n../app\nimport site\n', encoding='utf-8')
+    if os.name == 'nt':
+        # Use the bundled interpreter and staged import path; do not start any service.
+        subprocess.run([str(destination / 'python/python.exe'), '-B', '-X', 'utf8', '-c',
+                        'import psutil, server, windows.bridge'],
+                       cwd=destination, check=True, timeout=30)
     for name in ('Windows使用与Codex排障手册.md', 'Windows使用与Codex排障手册.html', '发布验证说明.md'):
         copy(args.docs / name, destination / 'docs' / name)
     copy(destination / 'docs/Windows使用与Codex排障手册.md', destination / 'app/README.md')
@@ -121,7 +127,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     payload = stage(args)
-    prefix = '/' if __import__('os').name == 'nt' else '-'
+    prefix = '/' if os.name == 'nt' else '-'
     subprocess.run([str(args.makensis.resolve()), prefix + 'INPUTCHARSET', 'UTF8', prefix + 'V3', prefix + 'DPAYLOAD=' + str(payload),
                     prefix + 'DOUTPUT=' + str(args.output.resolve()), str(Path(__file__).with_name('installer.nsi'))], check=True)
     print('SHA256', digest(args.output), args.output.name)

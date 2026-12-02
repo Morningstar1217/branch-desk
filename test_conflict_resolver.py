@@ -63,6 +63,7 @@ if mode == 'test-conflict':
 if mode == 'markers':
     (root/'common.txt').write_text('<<<<<<< target\\ntarget content\\n=======\\nsource content\\n>>>>>>> source\\n')
 if mode == 'outside': (root/'incoming.txt').write_text('unexpected outside edit')
+if mode == 'outside-tracked': (root/'.gitignore').write_text('*.secret\\n*.local\\n')
 if mode == 'move-head':
     subprocess.check_call([GIT, '-C', str(root), 'update-ref', 'refs/heads/target', INCOMING])
 result = {'status':'blocked' if mode == 'blocked' else 'resolved','summary':'fixture blocked' if mode == 'blocked' else 'fixture checked'}

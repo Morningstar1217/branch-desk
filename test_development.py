@@ -42,8 +42,14 @@ class DevelopmentTests(unittest.TestCase):
         self.skill.parent.mkdir(parents=True);self.skill.write_text('# fixture')
         self.executable = self.root / 'fake-codex';self.executable.write_text('#!'+sys.executable+'\n'+FAKE);self.executable.chmod(0o700)
         self.capture = self.root / 'capture.json'
+        self.requirement_tree = self.repo_path / '.aidp/worktrees/M-123-title'
+        self.requirement_tree.mkdir(parents=True)
+        self.trees = [dict(path=str(self.repo_path), branch='master', head='base-sha', missing=False),
+                      dict(path=str(self.requirement_tree), branch='M-123-title', head='feature-sha', missing=False)]
+        self.refs = [dict(ref='refs/heads/' + tree['branch'], sha=tree['head']) for tree in self.trees]
+        self.refs.append(dict(ref='refs/remotes/origin/master', sha='remote-base-sha'))
         self.repo = SimpleNamespace(root=str(self.repo_path),target=lambda p:p,
-            worktrees=lambda:[dict(path='/different-worktree',branch='M-123-title',missing=False)])
+            worktrees=lambda:self.trees, refs=lambda:self.refs, resolver=SimpleNamespace(guard=Mock()))
         self.schedule = SimpleNamespace(identifier=FeishuProject.identifier,config=dict(enabled=True),space_id='62983005bc43adc6923d707d',
             ensure_enabled=lambda: None,client=SimpleNamespace(allowed=None,disabled=[]),
             requirement=Mock(return_value=dict(work_item_id='123',title='实际需求',url='https://project.feishu.cn/platform/story/detail/123')))
@@ -85,6 +91,9 @@ class DevelopmentTests(unittest.TestCase):
         self.assertNotIn('--model',captured['args']);self.assertNotIn('--output-schema',captured['args'])
         self.assertTrue(captured['prompt'].startswith('$lark-requirement-frontend-dev\nhttps://project.feishu.cn/platform/story/detail/123\n'))
         self.assertNotIn('untrusted.invalid',captured['prompt'])
+        self.assertIn('唯一目录：' + str(self.requirement_tree), captured['prompt'])
+        self.assertIn('"refs/remotes/origin/master": "remote-base-sha"', captured['prompt'])
+        self.repo.resolver.guard.assert_called_once_with(str(self.requirement_tree))
         self.assertIn('不修改业务代码',captured['prompt']);self.assertIn('确认计划后继续开发',captured['prompt'])
         self.assertIn('桌面续聊须按其实际权限状态判断', captured['prompt'])
         self.assertNotIn('本会话已使用完全访问执行环境', captured['prompt'])
@@ -96,6 +105,30 @@ class DevelopmentTests(unittest.TestCase):
         self.assertNotIn('mcp_servers.FeishuProjectMcp.enabled_tools=', '\n'.join(captured['args']))
         self.assertIn('实施权限范围',result['summary'])
         self.opener.assert_called_once_with('codex://threads/fixture-development-thread')
+
+    def test_review_scope_prefers_saved_association_and_falls_back_for_ambiguous_names(self):
+        extra = dict(ref='refs/heads/M-123-other', sha='other-sha')
+        self.refs.append(extra)
+        self.assertEqual(self.launcher.review_scope('123')['path'], self.repo.root)
+        self.launcher.history = Mock()
+        self.launcher.history.tasks.return_value = {'123': {'branch_ref': extra['ref']}}
+        review = self.launcher.review_scope('123')
+        self.assertEqual(review['path'], self.repo.root)
+        self.assertEqual(review['refs'][extra['ref']], extra['sha'])
+        self.launcher.history.tasks.return_value = {'123': {'branch_ref': self.refs[1]['ref']}}
+        self.assertEqual(self.launcher.review_scope('123')['path'], str(self.requirement_tree))
+
+    def test_running_read_blocks_only_its_scope_and_releases_it_on_exit(self):
+        os.environ['DEV_MODE'] = 'hold'
+        self.launcher.start({'work_item_id': '123'})
+        self.launcher.guard_worktree(self.repo.root, 'refs/heads/master')
+        with self.assertRaisesRegex(ValueError, '开发读取'):
+            self.launcher.guard_worktree(str(self.requirement_tree / '..' / self.requirement_tree.name))
+        with self.assertRaisesRegex(ValueError, '开发读取'):
+            self.launcher.guard_worktree(ref='refs/heads/M-123-title')
+        self.close()
+        self.assertNotEqual(self.finish()['status'], 'running')
+        self.launcher.guard_worktree(str(self.requirement_tree), 'refs/heads/M-123-title')
 
     def test_model_released_before_desktop_handoff(self):
         os.environ['DEV_MODE']='linger';observed=[]

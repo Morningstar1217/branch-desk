@@ -71,6 +71,7 @@ function fixture(pinned = null) {
   } };
   vm.runInContext(read('app.js'), context);
   f.ui.confirmationDialog.value = { showModal() {}, close() {} };
+  f.ui.projectDialog.value = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
   f.ui.overviewPane.value = { scrollTop: 0, closest() { return f.moduleScroll; }, focus() { f.focused = 'overview'; } };
   return Object.assign(f, { vue, snapshot, context, async ready() { await f.ui.refresh(); await vue.nextTick(); f.calls.length = 0; },
     async settle() { for (let i = 0; i < 6; i++) await vue.nextTick(); },
@@ -167,26 +168,41 @@ async function unlinkFixture(f, count = 2) {
   await check('one merge action updates, applies the source and stops at the local commit preview', async f => {
     const ui = f.ui, tree = f.trees[1], source = f.trees[2].ref;
     await ui.enterReview(tree); ui.source.value = source; await f.settle(); f.calls.length = 0;
+    let finishPreparation;
+    const preparation = new Promise(resolve => { finishPreparation = resolve; });
     f.handlers['merge/prepare'] = async data => {
       assert.deepEqual(data, { sources: [source], targets: [tree.ref] });
+      await preparation;
       f.snapshotOverrides = { head: 'updated' };
       return { status: 'ready', preparation: 'prepared-token', updates: [] };
     };
+    f.handlers.overview = async () => {
+      assert.equal(ui.operationProgress.value, '刷新分支状态');
+      return f.overview;
+    };
     f.handlers.preview = async data => {
+      assert.equal(ui.operationProgress.value, '检查合并差异');
       assert.deepEqual(data, { path: tree.path, ref: source, preparation: 'prepared-token' });
       assert.equal(ui.state.value.head, 'updated');
       return { plan: 'latest-plan', count: 1, state: f.snapshot(tree), source, sourceSha: 'incoming', preflight: { status: 'clean', files: [] } };
     };
     f.handlers.merge = async data => {
+      assert.equal(ui.operationProgress.value, '执行合并');
       assert.deepEqual(data, { plan: 'latest-plan' });
       f.snapshotOverrides = { head: 'updated', operations: ['MERGE_HEAD'], blocked: '合并待提交' };
       return { kind: 'pending', state: f.snapshot(tree) };
     };
     f.handlers['commit/preview'] = async data => {
+      assert.equal(ui.operationProgress.value, '读取暂存差异');
       assert.deepEqual(data, { path: tree.path });
       return { plan: 'commit-plan', mode: 'merge', branch: tree.branch, message: 'merge: fixture' };
     };
-    await Promise.all([ui.merge(), ui.merge()]);
+    const merge = ui.merge();
+    assert.equal(ui.operationProgress.value, '获取远端并更新分支');
+    assert.equal(ui.progressInReview.value, true);
+    await ui.merge();
+    finishPreparation();
+    await merge;
     assert.deepEqual(f.calls.map(call => call.route), ['merge/prepare', 'overview', 'status', 'preview', 'merge', 'commit/preview']);
     assert.equal(ui.plan.value, null); assert.equal(ui.busy.value, false);
     assert.equal(ui.commitPreview.value.plan, 'commit-plan');
@@ -194,6 +210,50 @@ async function unlinkFixture(f, count = 2) {
     assert.equal(ui.confirmation.value, null);
     assert.equal(ui.source.value, source); assert(ui.fetchedAt.value);
   });
+  for (const fails of [false, true]) {
+    await check('commit keeps the preview while hooks run and ' + (fails ? 'rechecks status on failure' : 'refreshes branches on success'), async f => {
+      const ui = f.ui, tree = f.trees[1];
+      f.snapshotOverrides = { operations: ['MERGE_HEAD'], blocked: '合并待提交' };
+      await ui.enterReview(tree); await f.settle(); f.calls.length = 0;
+      f.handlers['commit/preview'] = async () => ({ plan: 'commit-plan', mode: 'merge', branch: tree.branch, message: 'merge: fixture' });
+      await ui.previewCommit(true);
+      let finishHooks, refreshProgress;
+      const hooks = new Promise(resolve => { finishHooks = resolve; });
+      f.handlers.commit = async data => {
+        assert.deepEqual(data, { plan: 'commit-plan' });
+        await hooks;
+        if (fails) throw Error('项目 hook 拒绝提交');
+        f.snapshotOverrides = { head: 'committed' };
+        return { sha: 'committed', state: f.snapshot(tree) };
+      };
+      f.handlers[fails ? 'status' : 'overview'] = async () => {
+        refreshProgress = ui.operationProgress.value;
+        return fails ? f.snapshot(tree) : f.overview;
+      };
+
+      const commit = ui.commitMerge();
+      assert.equal(ui.operationProgress.value, '提交本次合并（执行项目 hooks）');
+      assert.equal(ui.commitPreview.value.plan, 'commit-plan');
+      assert.equal(ui.reloadLocked.value, true);
+      await ui.commitMerge();
+      ui.cancelCommitPreview();
+      assert.equal(ui.commitPreview.value.plan, 'commit-plan');
+      assert.equal(f.calls.filter(call => call.route === 'commit').length, 1);
+      finishHooks();
+      await commit;
+      assert.equal(refreshProgress, fails ? '核对工作区状态' : '本地提交完成，刷新分支状态');
+      assert.equal(ui.operationProgress.value, '');
+      assert.equal(ui.commitPreview.value, null);
+      assert.equal(ui.reloadLocked.value, false);
+      assert(!f.calls.some(call => call.route === 'push'));
+      if (fails) {
+        assert.match(ui.error.value, /项目 hook 拒绝提交/);
+        assert.equal(ui.canCommit.value, true);
+      } else {
+        assert.equal(ui.state.value.head, 'committed');
+      }
+    });
+  }
   await check('already integrated sources and blocked targets never execute the automatic merge', async f => {
     const ui = f.ui, tree = f.trees[1];
     await ui.enterReview(tree); ui.source.value = f.trees[2].ref; await f.settle(); f.calls.length = 0;
@@ -207,8 +267,8 @@ async function unlinkFixture(f, count = 2) {
     assert.match(ui.error.value, /工作区已变化/);
     assert(!f.calls.some(call => ['merge', 'commit/preview', 'commit', 'push'].includes(call.route)));
   });
-  await check('conflict polling opens the commit review only after Codex succeeds', async f => {
-    const ui = f.ui, tree = f.trees[1];
+  await check('conflict polling continues in the branch table while opening another worktree conversation', async f => {
+    const ui = f.ui, tree = f.trees[1], other = f.trees[2];
     await ui.enterReview(tree); ui.source.value = f.trees[2].ref; await f.settle(); f.calls.length = 0;
     let poll;
     f.context.setTimeout = (fn, delay) => { if (delay === 2500) poll = fn; return 0; };
@@ -221,11 +281,46 @@ async function unlinkFixture(f, count = 2) {
     f.handlers['commit/preview'] = async () => ({ plan: 'reviewed-commit', mode: 'merge', branch: tree.branch, message: 'merge: fixture' });
     await ui.merge(); await f.settle();
     assert.equal(ui.commitPreview.value, null);
+    assert.equal(ui.resolving.value, true);
+    assert.equal(ui.navigationLocked.value, true);
+    assert.equal(ui.branchViewLocked.value, false);
+    await ui.chooseReviewBranch(other);
+    await f.settle();
+    assert.equal(ui.reviewedBranch.value.branch, other.branch);
+    assert.equal(ui.showingReviewTarget.value, false);
+    assert.equal(ui.path.value, tree.path);
+    assert.equal(ui.source.value, other.ref);
+    await ui.toggleMergePane();
+    assert.equal(ui.mergePane.value, 'overview');
+    assert.equal(ui.canOpenBranchConversation(tree), false);
+    assert.equal(ui.canOpenBranchConversation(other), true);
+    assert.equal(ui.canUpdateBranch(other), false);
+    await ui.enterReview(other);
+    await ui.openBranchConversation(tree);
+    assert.equal(ui.path.value, tree.path);
+    assert(!f.calls.some(call => call.route === 'codex/new'));
     await poll();
     assert.equal(ui.commitPreview.value, null);
+    let opened;
+    f.handlers['codex/new'] = data => new Promise(resolve => { opened = () => resolve({ branch: data.branch }); });
+    const conversation = ui.openBranchConversation(other);
+    await f.settle();
+    assert.equal(ui.canOpenBranchConversation(other), false);
+    await ui.openBranchConversation(other);
+    assert.deepEqual(plain(f.calls.filter(call => call.route === 'codex/new').map(call => call.data)),
+      [{ path: other.path, branch: other.branch }]);
     f.snapshotOverrides.conflicts = [];
     f.snapshotOverrides.resolution.status = 'succeeded';
     await poll();
+    assert.equal(ui.mergePane.value, 'overview');
+    assert.equal(ui.commitPreview.value.plan, 'reviewed-commit');
+    opened(); await conversation;
+    await ui.toggleMergePane();
+    assert.equal(ui.mergePane.value, 'review');
+    assert.equal(ui.showingReviewTarget.value, false);
+    await ui.returnToReviewTarget();
+    assert.equal(ui.showingReviewTarget.value, true);
+    assert.equal(ui.source.value, other.ref);
     assert.equal(ui.commitPreview.value.plan, 'reviewed-commit');
     assert(!f.calls.some(call => ['conflicts/resolve', 'commit', 'push'].includes(call.route)));
     ui.cancelCommitPreview();
@@ -338,9 +433,25 @@ async function unlinkFixture(f, count = 2) {
     const buttons = () => walk(render(model, [])).filter(node => node.type === 'button');
     const button = label => buttons().find(node => text(node) === label);
     const labels = () => buttons().map(text);
-    const idle = ['更新', '合并', '提交', '推送'];
+    const inspectorStart = html.indexOf('<section v-if="reviewedBranch"');
+    const inspector = f.vue.compile(html.slice(inspectorStart, html.indexOf('</section>', inspectorStart) + '</section>'.length), { decodeEntities: value => value });
+    const inspectorButton = label => walk(inspector(model, [])).find(node => node.type === 'button' && text(node) === label);
+    f.services = { [tree.path]: { status: 'stopped' } };
+    await ui.refreshServices();
+    const idle = ['合并', '提交', '推送'];
     assert.deepEqual([...labels()].sort(), [...idle].sort());
-    assert.equal(button('更新').props.disabled, false);
+    assert(!inspectorButton('对话'));
+    assert.equal(inspectorButton('启动').props.disabled, false);
+    assert.equal(inspectorButton('更新').props.disabled, false);
+    f.services[tree.path] = { status: 'running', ports: [8080] };
+    await ui.refreshServices();
+    assert.equal(inspectorButton('停止').props.disabled, false);
+    assert(!inspectorButton('启动'));
+    assert.equal(inspectorButton('服务详情').props.disabled, false);
+    assert.equal(inspectorButton('释放工作区').props.disabled, false);
+    assert.equal(inspectorButton('删除本地分支').props.disabled, false);
+    f.services[tree.path] = { status: 'stopped' };
+    await ui.refreshServices();
     assert.equal(button('合并').props.disabled, false);
     assert.equal(button('提交').props.disabled, false, 'A clean cached snapshot still permits reading current changes');
     assert.equal(button('推送').props.disabled, false);
@@ -404,9 +515,36 @@ async function unlinkFixture(f, count = 2) {
     assert.equal(ui.plan.value, null); assert(ui.fetchedAt.value); assert.match(ui.message.value, /远端引用和列表已刷新/);
     const html = read('index.html');
     assert.equal((html.match(/@click="fetchRemote"/g) || []).length, 1);
-    assert.match(html, /@click="fetchRemote"[^>]*>刷新<\/button>/);
-    assert.match(html, /@click="restartWorkbench"[^>]*>重启当前工作台<\/button>/);
+    assert.match(html, /@click="fetchRemote"[^>]*>刷新远端<\/button>/);
     assert.doesNotMatch(html, />刷新远端引用<\/button>|>刷新列表<\/button>/);
+  });
+  await check('toolbar groups merge directions, current job and the three cleanup flows', async f => {
+    const html = read('index.html');
+    const start = html.indexOf('</batch-dialog>') + '</batch-dialog>'.length;
+    const toolbar = html.slice(start, html.indexOf('\n      </div>\n    </header>', start));
+    const render = f.vue.compile(`<div>${toolbar}</div>`, { decodeEntities: value => value });
+    const actions = [];
+    const batchDialog = { job: null, running: false, open: mode => actions.push(mode), showJob: () => actions.push('job') };
+    const model = f.vue.proxyRefs({ ...f.ui, batchDialog, openBulkCleanup: mode => actions.push(mode) });
+    const walk = node => typeof node === 'object' && node ? [node, ...(Array.isArray(node.children) ? node.children.flatMap(walk) : [])] : [];
+    const label = node => typeof node === 'string' ? node : Array.isArray(node?.children) ? node.children.map(label).join('') : node?.children || '';
+    const buttons = () => walk(render(model, [])).filter(node => node.type === 'button');
+    const names = () => buttons().map(label);
+    const button = name => buttons().find(node => !node.props?.popovertarget && label(node) === name);
+    const directions = ['批量合并', '批量同步'];
+    const cleanup = ['释放工作区（保留分支）', '删除无工作区的本地分支', '清理已合并分支和工作区'];
+    assert.deepEqual(names(), ['批量合并', ...directions, '清理', ...cleanup, '刷新远端']);
+    for (const name of [...directions, ...cleanup]) button(name).props.onClick();
+    assert.deepEqual(actions, ['all-in', 'sync', 'release', 'delete', 'merged']);
+    batchDialog.job = { status: 'running' }; batchDialog.running = true; f.ui.batchRunning.value = true;
+    assert.deepEqual(names(), ['批量合并执行中', '查看进度', '清理', ...cleanup, '刷新远端']);
+    assert(cleanup.every(name => button(name).props.disabled));
+    assert.equal(button('刷新远端').props.disabled, true);
+    button('查看进度').props.onClick();
+    batchDialog.job = { status: 'failed' }; batchDialog.running = false; f.ui.batchRunning.value = false;
+    assert.deepEqual(names(), ['批量合并', ...directions, '上次结果', '清理', ...cleanup, '刷新远端']);
+    button('上次结果').props.onClick();
+    assert.deepEqual(actions.slice(-2), ['job', 'job']);
   });
   await check('refresh always attempts the list read, retains both errors and never retries or stamps a failed fetch', async f => {
     const ui = f.ui; ui.fetchedAt.value = 'previous';
@@ -424,6 +562,12 @@ async function unlinkFixture(f, count = 2) {
     const ui = f.ui, original = { identity: 'a'.repeat(32), common: '/fixture/.git', app: '/workbench', pid: 123 };
     let restarted = false, reloads = 0;
     f.context.location.reload = () => { reloads++; };
+    const html = read('index.html'), dialogStart = html.indexOf('<dialog ref="projectDialog"');
+    const settingsHeader = html.slice(dialogStart, html.indexOf('<section class="project-dialog-section">', dialogStart));
+    assert.match(settingsHeader, /@click="restartWorkbench"[^>]*>重启当前工作台<\/button>/);
+    assert.equal((html.match(/@click="restartWorkbench"/g) || []).length, 1);
+    await ui.restartWorkbench(); assert.equal(f.calls.length, 0);
+    ui.openProjectDialog();
     f.handlers.runtime = async () => ({ ...original, identity: (restarted ? 'b' : 'a').repeat(32) });
     f.handlers['runtime/restart'] = async data => {
       assert.deepEqual(data, { confirmed: true, expected_identity: original.identity });
@@ -433,9 +577,10 @@ async function unlinkFixture(f, count = 2) {
     assert.equal(ui.confirmation.value.title, '重启当前工作台？');
     assert(!f.calls.some(call => call.route === 'runtime/restart'));
     ui.finishConfirmation(false); await cancelled; assert.equal(reloads, 0);
+    assert.equal(ui.projectDialog.value.open, true);
     const accepted = ui.restartWorkbench(); await f.settle(); ui.finishConfirmation(true); await accepted;
     assert.equal(f.calls.filter(call => call.route === 'runtime/restart').length, 1);
-    assert.equal(reloads, 1); assert.equal(ui.busy.value, false);
+    assert.equal(reloads, 1); assert.equal(ui.busy.value, false); assert.equal(ui.projectDialog.value.open, false);
   });
   await check('restart waits through old and unavailable runtime probes, then stops on timeout without replaying the request', async f => {
     const ui = f.ui, original = { identity: 'a'.repeat(32), common: '/fixture/.git', app: '/workbench' };
@@ -451,6 +596,7 @@ async function unlinkFixture(f, count = 2) {
       return original;
     };
     f.handlers['runtime/restart'] = async () => { accepted = true; return { status: 'restarting' }; };
+    ui.openProjectDialog();
     const result = ui.restartWorkbench(); await f.settle(); ui.finishConfirmation(true); await result;
     assert.match(ui.error.value, /重启超时/); assert.equal(reloads, 0); assert(probes > 1);
     assert.equal(f.calls.filter(call => call.route === 'runtime/restart').length, 1);
@@ -461,6 +607,12 @@ async function unlinkFixture(f, count = 2) {
     let reloads = 0, current = original;
     f.context.location.reload = () => { reloads++; };
     f.handlers.runtime = async () => current;
+    ui.openProjectDialog();
+    ui.projectForm.value.service.mode = 'unsaved';
+    assert.equal(ui.canRestartWorkbench.value, false);
+    await ui.restartWorkbench(); assert.equal(f.calls.length, 0);
+    delete ui.projectForm.value.service.mode;
+    ui.projectBusy.value = true; await ui.restartWorkbench(); assert.equal(f.calls.length, 0); ui.projectBusy.value = false;
     ui.plan.value = { plan: 'pending' }; await ui.restartWorkbench(); assert.equal(f.calls.length, 0); ui.plan.value = null;
     ui.scheduleDirty.value = true; await ui.restartWorkbench(); assert.equal(f.calls.length, 0); ui.scheduleDirty.value = false;
     f.handlers['runtime/restart'] = async () => {
@@ -469,6 +621,7 @@ async function unlinkFixture(f, count = 2) {
     const mismatch = ui.restartWorkbench(); await f.settle(); ui.finishConfirmation(true); await mismatch;
     assert.match(ui.error.value, /身份不匹配/); assert.equal(reloads, 0);
     current = original; f.handlers['runtime/restart'] = async () => { throw Error('接口不存在'); };
+    ui.openProjectDialog();
     const oldBackend = ui.restartWorkbench(); await f.settle(); ui.finishConfirmation(true); await oldBackend;
     assert.match(ui.error.value, /通过启动器重启一次/); assert.equal(reloads, 0);
     assert.equal(f.calls.filter(call => call.route === 'runtime/restart').length, 2);
@@ -644,9 +797,10 @@ async function unlinkFixture(f, count = 2) {
     function text(node) { return typeof node === 'string' ? node : Array.isArray(node) ? node.map(text).join('') : node && typeof node === 'object' ? text(node.children) : ''; }
     await ui.openBulkCleanup('merged');
     assert.match(text(render(f.vue.proxyRefs(ui), [])), /环境分支保留/);
+    assert.match(text(render(f.vue.proxyRefs(ui), [])), /点击右上角“刷新远端”/);
     ui.bulkCleanupSelected.value = [f.trees[1].ref]; await ui.previewBulkCleanup();
     assert.match(text(render(f.vue.proxyRefs(ui), [])), /确认释放并删除本地分支/);
-    assert.match(html, /@click="openBulkCleanup\('merged'\)"[^>]*>删除已合并的分支/);
+    assert.match(html, /@click="openBulkCleanup\('merged'\)"[^>]*>清理已合并分支和工作区/);
   });
   await check('existing ordinary bulk release and delete retain their separate preview and execution routes', async f => {
     const ui = mergedCleanupFixture(f);
@@ -737,6 +891,7 @@ async function unlinkFixture(f, count = 2) {
   }
   await check('one disclosure contains details and actions, opens one branch and restores focus without selecting a worktree', async f => {
     const ui = f.ui, tree = f.trees[1];
+    await ui.toggleMergePane();
     assert.equal(ui.mergePane.value, 'overview'); assert.match(ui.branchWorkspace(tree).label, /未检查/);
     ui.toggleBranchDetails(tree);
     assert.equal(ui.expandedBranch.value, tree.ref); assert.equal(ui.path.value, '');
@@ -817,6 +972,7 @@ async function unlinkFixture(f, count = 2) {
     const ui = f.ui, tree = f.trees[1];
     const html = read('index.html'), actions = html.slice(html.indexOf('class="branch-row-actions"'), html.indexOf('</div></td>', html.indexOf('class="branch-row-actions"')));
     assert(actions.indexOf('openBranchConversation(w)') < actions.indexOf('启动</button>'));
+    assert.match(actions, /@click="openBranchConversation\(w\)"\s+:disabled="!canOpenBranchConversation\(w\)"/);
     const pending = ui.openBranchConversation(tree); await f.settle(); await pending;
     assert.deepEqual(plain(f.calls.find(call => call.route === 'codex/new').data), { path: tree.path, branch: tree.branch });
     assert.match(ui.message.value, /已在 Codex 打开「M-2-需求乙」的新对话.*提示已预填/);
@@ -941,6 +1097,34 @@ async function unlinkFixture(f, count = 2) {
     assert(f.ui.commitMessage.value.length <= 108);
     assert.equal((f.ui.commitMessage.value.match(/M-7139236919/g) || []).length, 1);
   });
+  await check('commit suggestions follow selected and already staged files while preserving manual edits', async f => {
+    const ui = f.ui, tree = f.trees[1];
+    tree.branch = 'M-7150434034-【商店增长分析】报表';
+    tree.name = tree.branch; tree.ref = 'refs/heads/' + tree.branch;
+    const doc = 'docs/testing/report.md';
+    const testA = 'src/report/__tests__/ReportInsights.spec.cjs', testB = 'src/report/reportLogic.test.js';
+    const codeA = 'src/report/ReportInsights.vue', codeB = 'src/report/metrics.ts';
+    f.snapshotOverrides = { status: 'M  ' + doc };
+    f.changeFiles = [{ path: doc, staged: true }, ...[testA, testB, codeA, codeB].map(path => ({ path, unstaged: true }))];
+    await ui.enterReview(tree); f.calls.length = 0;
+    await ui.reviewCurrentChanges();
+    assert.equal(ui.commitMessage.value, 'docs: M-7150434034 更新【商店增长分析】报表的文档');
+    ui.stageFiles.value = [testA];
+    assert.equal(ui.commitMessage.value, 'test: M-7150434034 更新【商店增长分析】报表的测试\n\n- 更新 1 份文档');
+    const custom = 'fix: M-7150434034 手动填写说明';
+    ui.commitMessage.value = custom;
+    ui.toggleAllStageFiles(true);
+    assert.equal(ui.commitMessage.value, custom);
+    await ui.reviewCurrentChanges(true);
+    assert.equal(ui.commitMessage.value, custom);
+    ui.toggleAllStageFiles(true);
+    ui.useCommitSuggestion();
+    const suggestion = 'fix: M-7150434034 更新【商店增长分析】报表的 ReportInsights、metrics\n\n- 更新 2 个测试文件、1 份文档';
+    assert.equal(ui.commitMessage.value, suggestion);
+    assert.deepEqual(f.calls.map(call => call.route), ['changes', 'changes']);
+    await ui.stageCurrentFiles();
+    assert.equal(f.calls.find(call => call.route === 'stage').data.message, suggestion);
+  });
   await check('staging an all-staged current branch keeps the selected workspace and opens its commit preview', async f => {
     const tree = f.trees[1];
     tree.branch = 'M-7141925811-【结算】月度对账工具';
@@ -1053,7 +1237,6 @@ async function unlinkFixture(f, count = 2) {
   await check('stopped project opens a status prompt and starts only on explicit action', async f => {
     const ui = f.ui, project = { id: 'b'.repeat(64), path: '/stopped', name: '未启动项目' };
     f.projectStatus = 'stopped';
-    ui.projectDialog.value = { open: false, showModal() { this.open = true; }, close() { this.open = false; } };
     await ui.connectProject(project);
     assert.equal(ui.projectDialog.value.open, true);
     assert.equal(f.assigned, undefined);
@@ -1071,8 +1254,41 @@ async function unlinkFixture(f, count = 2) {
     const update = f.calls.find(call => call.route === 'projects/update');
     assert.deepEqual(plain(update.data), { id: 'a'.repeat(64), name: '新项目名' });
   });
+  await check('branch management opens the split view without selecting a target or offering a table toggle', async f => {
+    const ui = f.ui;
+    assert.equal(ui.view.value, 'merge');
+    assert.equal(ui.mergePane.value, 'review');
+    assert.equal(ui.state.value, null);
+    assert.equal(ui.source.value, '');
+    assert.equal(ui.showReviewEmpty.value, true);
+    ui.focusReviewSearch();
+    assert.equal(f.focused, 'review-target-search');
+    assert.deepEqual(f.calls, []);
+    await ui.refresh();
+    assert.equal(ui.mergePane.value, 'review');
+    assert(!f.calls.some(call => ['target', 'status', 'fetch'].includes(call.route)));
+    assert.doesNotMatch(read('index.html'), /merge-view-toggle|表格视图|双栏视图/);
+    await ui.chooseReviewBranch(f.uncreated);
+    assert.equal(ui.showReviewEmpty.value, false);
+    assert.equal(ui.state.value, null);
+  });
+  await check('appearance changes locally and persists while unknown preferences are ignored', async f => {
+    const applied = [];
+    f.context.document.documentElement = { setAttribute(name, value) { applied.push([name, value]); } };
+    f.ui.setAppearance('dark');
+    assert.deepEqual(applied.at(-1), ['data-theme', 'dark']);
+    assert.equal(f.storage.get('branch-desk-appearance'), 'dark');
+    f.ui.setAppearance('light');
+    assert.deepEqual(applied.at(-1), ['data-theme', 'light']);
+    f.ui.setAppearance('unknown');
+    assert.equal(f.ui.appearance.value, 'light');
+    f.ui.setAppearance('system');
+    assert.equal(f.storage.get('branch-desk-appearance'), 'system');
+    assert.equal(f.calls.length, 0);
+  });
   await check('review round trip preserves filters, scroll, selected source and unfinished preview', async f => {
     const ui = f.ui, tree = f.trees[1];
+    await ui.toggleMergePane();
     ui.search.value = '需求'; ui.treeFilter.value = 'worktree'; ui.branchSort.value = 'name'; ui.toggleBranchDetails(tree);
     await f.settle(); ui.overviewPane.value.scrollTop = 210; f.moduleScroll.scrollTop = 80; f.context.scrollY = 40;
     await ui.enterReview(tree); await f.settle();
@@ -1088,6 +1304,124 @@ async function unlinkFixture(f, count = 2) {
     const before = f.calls.length; await ui.enterReview(tree);
     assert.equal(f.calls.length, before); assert.equal(ui.plan.value.plan, 'existing');
     assert.equal(ui.source.value, f.trees[2].ref); assert.equal(ui.commitMessage.value, '保留说明');
+  });
+  await check('one branch click enters an existing worktree while creating one still requires confirmation', async f => {
+    const ui = f.ui, [first, second, third] = f.trees;
+    f.overview.branches.push(
+      { branch: 'missing', ref: 'refs/heads/missing', missing: true },
+      { branch: '', path: '/fixture/detached' });
+    ui.overview.value = { ...f.overview };
+    ui.preferences.value = { pinned: [third.ref], recent: [] };
+    ui.search.value = 'master';
+    assert.deepEqual(plain(ui.reviewTargets.value.map(tree => tree.branch)), [third.branch, first.branch, second.branch, f.uncreated.branch, 'missing', '']);
+    ui.treeFilter.value = 'pinned';
+    assert.deepEqual(plain(ui.reviewTargets.value.map(tree => tree.branch)), [third.branch]);
+    ui.treeFilter.value = 'all';
+    ui.reviewSearch.value = '  m-2  ';
+    assert.deepEqual(plain(ui.reviewTargets.value.map(tree => tree.branch)), [second.branch]);
+    assert.equal(ui.search.value, 'master');
+    const html = read('index.html'), start = html.indexOf('<div class="merge-review-navigation">');
+    const render = f.vue.compile(html.slice(start, html.indexOf('<div class="merge-content"', start)), { decodeEntities: value => value });
+    const walk = value => Array.isArray(value) ? value.flatMap(walk) : value && typeof value === 'object' ? [value, ...walk(value.children)] : [];
+    const sidebar = () => walk(render(f.vue.proxyRefs(ui), []));
+    const target = () => sidebar().find(node => node.props?.class === 'review-target-item');
+    const copyButtons = () => sidebar().filter(node => node.props?.class === 'branch-copy');
+    const conversation = () => sidebar().find(node => node.props?.class === 'branch-conversation');
+    const copied = [];
+    f.context.navigator = { clipboard: { async writeText(value) { copied.push(value); } } };
+    const filters = sidebar().find(node => node.props?.class === 'review-list-tools');
+    const buttons = walk(filters.children).filter(node => node.type === 'button');
+    assert.deepEqual(Array.from(buttons, node => node.children), ['全部', '常用', '最近使用', '运行中', '已有工作区', '仅远端']);
+    buttons[4].props.onClick();
+    assert.equal(ui.treeFilter.value, 'worktree');
+    buttons[0].props.onClick();
+    assert.equal(ui.treeFilter.value, 'all');
+    assert.equal(target().props['aria-pressed'], false);
+    assert.equal(copyButtons().length, 1);
+    const copy = copyButtons()[0];
+    const nameAndActions = sidebar().find(node => node.props?.class === 'review-row-title');
+    const actions = () => sidebar().find(node => node.props?.class === 'review-row-actions');
+    assert.equal(nameAndActions.children.at(-1).props.class, 'review-row-actions');
+    assert.deepEqual(Array.from(actions().children, node => node.props.class), ['branch-copy', 'branch-conversation']);
+    assert.equal(copy.props['aria-label'], '复制分支名称：' + second.branch);
+    const callsBeforeCopy = f.calls.length;
+    await copy.props.onClick();
+    assert.deepEqual(copied, [second.branch]);
+    assert.equal(target().props['aria-pressed'], false);
+    assert.equal(f.calls.length, callsBeforeCopy);
+    await target().props.onClick();
+    await f.settle();
+    assert.equal(ui.reviewedBranch.value.branch, second.branch);
+    assert.equal(ui.reviewedStatus.value.branch, second.branch);
+    assert.equal(ui.state.value.branch, second.branch);
+    assert.equal(ui.showingReviewTarget.value, true);
+    assert.equal(ui.confirmation.value, null);
+    assert.deepEqual(plain(f.calls.filter(call => call.route === 'target').map(call => call.data)), [{ ref: second.ref }]);
+    assert.equal(target().props['aria-pressed'], true);
+    ui.plan.value = { plan: 'draft-merge' };
+    assert.equal(conversation().props.disabled, true);
+    ui.plan.value = null;
+    await ui.chooseReviewBranch(first);
+    assert.equal(conversation().props.disabled, false);
+    const callIndex = f.calls.length;
+    await conversation().props.onClick();
+    assert.deepEqual(plain(f.calls.slice(callIndex)), [
+      { route: 'codex/new', data: { path: second.path, branch: second.branch } },
+    ]);
+    assert.equal(ui.reviewedBranch.value.branch, first.branch);
+    assert.equal(ui.state.value.branch, first.branch);
+    assert.equal(ui.showingReviewTarget.value, true);
+    assert.equal(ui.confirmation.value, null);
+    ui.reviewSearch.value = 'missing';
+    assert.deepEqual(plain(ui.reviewTargets.value.map(tree => tree.branch)), ['missing']);
+    f.calls.length = 0;
+    await ui.chooseReviewBranch(f.uncreated); await f.settle();
+    assert.equal(ui.reviewedBranch.value.branch, 'new');
+    assert.equal(ui.showingReviewTarget.value, false);
+    assert.equal(ui.confirmation.value, null);
+    assert(!f.calls.some(call => call.route === 'target'));
+    const pending = ui.enterReview(ui.reviewedBranch.value);
+    await f.settle(); assert.equal(ui.confirmation.value.title, '创建独立 worktree');
+    ui.finishConfirmation(false); await pending;
+    assert.equal(ui.state.value.branch, first.branch);
+    await ui.chooseReviewBranch(first);
+    assert.equal(ui.showingReviewTarget.value, true);
+    ui.reviewSearch.value = 'detached';
+    assert.equal(copyButtons().length, 0);
+    assert.equal(actions(), undefined);
+    const remote = { branch: 'feature/remote', name: 'origin/feature/remote', remote: 'origin', ref: 'refs/remotes/origin/feature/remote' };
+    ui.overview.value = { ...f.overview, branches: [...f.overview.branches, remote] };
+    ui.reviewSearch.value = remote.name;
+    assert.equal(copyButtons().length, 1);
+    assert.equal(conversation(), undefined);
+    await copyButtons()[0].props.onClick();
+    assert.deepEqual(copied, [second.branch, remote.name]);
+    assert.equal(ui.reviewedBranch.value.branch, first.branch);
+  });
+  await check('a late worktree snapshot cannot overwrite the selected branch details', async f => {
+    const ui = f.ui, [mergeTarget, first, second] = f.trees;
+    await ui.enterReview(mergeTarget);
+    ui.source.value = first.ref;
+    ui.commitPreview.value = { mode: 'merge', plan: 'pending-preview' };
+    let finishFirst;
+    f.handlers.status = ({ path }) => path === first.path
+      ? new Promise(resolve => { finishFirst = () => resolve(f.snapshot(first)); })
+      : f.snapshot(second);
+    await ui.chooseReviewBranch(first); await f.settle();
+    assert.equal(ui.inspectionBusy.value, true);
+    await ui.chooseReviewBranch(second); await f.settle();
+    assert.equal(ui.reviewedStatus.value.branch, second.branch);
+    finishFirst(); await f.settle();
+    assert.equal(ui.reviewedStatus.value.branch, second.branch);
+    assert.equal(ui.inspectionBusy.value, false);
+    assert.equal(ui.state.value.branch, mergeTarget.branch);
+    assert.equal(ui.source.value, first.ref);
+    assert.equal(ui.commitPreview.value.plan, 'pending-preview');
+    ui.commitPreview.value = null;
+    ui.state.value = { ...ui.state.value, operations: ['MERGE_HEAD'] };
+    await ui.chooseReviewBranch(second);
+    assert.equal(ui.showingReviewTarget.value, false);
+    assert.equal(ui.state.value.branch, mergeTarget.branch);
   });
   await check('switching a reviewed branch requires confirmation and cancellation retains everything', async f => {
     const ui = f.ui;
@@ -1105,7 +1439,7 @@ async function unlinkFixture(f, count = 2) {
     ui.finishConfirmation(false); await cancel; assert.equal(f.calls.length, 0);
     await ui.enterReview({ ...f.trees[1], missing: true });
     ui.busy.value = true; await ui.enterReview(f.trees[1]); ui.busy.value = false; assert.equal(f.calls.length, 0);
-    f.failTarget = true; await ui.enterReview(f.trees[1]); assert.equal(ui.mergePane.value, 'overview'); assert.equal(ui.error.value, 'target unavailable');
+    f.failTarget = true; await ui.enterReview(f.trees[1]); assert.equal(ui.mergePane.value, 'review'); assert.equal(ui.error.value, 'target unavailable');
     f.failTarget = false;
     const create = ui.enterReview(f.uncreated); await f.settle(); ui.finishConfirmation(true); await create;
     assert.equal(ui.state.value.branch, 'new'); assert.equal(ui.mergePane.value, 'review');
@@ -1129,9 +1463,11 @@ async function unlinkFixture(f, count = 2) {
     await ui.navigateBranch(f.trees[1].ref); assert.equal(ui.mergePane.value, 'review');
     await ui.returnToOverview(); await ui.openTaskBranch({ work_item_id: '1', ref: f.trees[1].ref, title: '关联需求' });
     assert.equal(ui.mergePane.value, 'review'); assert.equal(ui.activeTask.value.title, '关联需求');
-    ui.resume.value = { view: 'merge', mergePane: 'review', filter: 'running', sort: 'name', path: f.trees[1].path, branch: f.trees[1].branch, source: '', search: '需求' };
+    ui.resume.value = { view: 'merge', mergePane: 'overview', filter: 'running', sort: 'name', path: f.trees[1].path, branch: f.trees[1].branch, source: f.trees[2].ref, search: '需求' };
     await ui.restoreWorkspace(); assert.equal(ui.mergePane.value, 'review'); assert.equal(ui.treeFilter.value, 'running'); assert.equal(ui.branchSort.value, 'name');
-    await ui.navigateBranch(f.uncreated.ref); assert.equal(ui.mergePane.value, 'overview'); assert.equal(ui.expandedBranch.value, f.uncreated.ref);
+    assert.equal(ui.state.value.branch, f.trees[1].branch);
+    assert.equal(ui.source.value, f.trees[2].ref);
+    await ui.navigateBranch(f.uncreated.ref); assert.equal(ui.mergePane.value, 'review'); assert.equal(ui.reviewedBranch.value.branch, f.uncreated.branch);
   });
   await check('service filtering and name order do not infer unqueried Git state', async f => {
     const ui = f.ui;

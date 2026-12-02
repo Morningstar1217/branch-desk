@@ -36,7 +36,7 @@ const SchedulePanel = {
     const draftFields = ['start', 'end', 'points', 'actual'];
     const localDrafts = ref({}), pendingDraft = ref(null), draftWarning = ref(''), draftSaved = ref(false);
     let draftStorageKey = '';
-    const busy = ref(false), editor = ref(null), draft = ref({}), plan = ref(null);
+    const busy = ref(false), busyLabel = ref(''), editor = ref(null), draft = ref({}), plan = ref(null);
     const development = ref({}), developmentReady = ref(false), developmentError = ref('');
     const links = ref({}), linksReady = ref(false), linksError = ref('');
     const moreId = ref('');
@@ -47,6 +47,8 @@ const SchedulePanel = {
       `${branch.name} ${branch.path}`.toLowerCase().includes(linkSearch.value.toLowerCase())));
     const linkValid = computed(() => linkBranches.value.some(branch => branch.ref === linkRef.value));
     const developing = computed(() => Object.values(development.value).some(job => job.status === 'running'));
+    const operationProgress = computed(() => busy.value ? busyLabel.value :
+      developing.value ? 'Codex 正在读取需求并生成计划' : '');
     let developmentTimer, stopped = false;
     const display = value => value === null || value === undefined || value === '' ? '未填写' : value;
     const formatTotal = value => typeof value === 'number'
@@ -177,9 +179,9 @@ const SchedulePanel = {
     function showError(message) {
       if (!stopped) props.showMessage(message, 'error');
     }
-    async function run(action) {
+    async function run(label, action) {
       if (busy.value) return;
-      busy.value = true;
+      busyLabel.value = label; busy.value = true;
       try { await action(); } catch (e) { showError(e.message); }
       finally { busy.value = false; }
     }
@@ -216,7 +218,7 @@ const SchedulePanel = {
         })) };
       }
     }
-    function refresh() { return run(readSchedule); }
+    function refresh() { return run('读取开发排期', readSchedule); }
     function week(offset = 0) {
       if (busy.value || editor.value) return;
       const current = today(), weekday = new Date(current + 'T12:00:00Z').getUTCDay();
@@ -262,7 +264,7 @@ const SchedulePanel = {
     const selectedReleaseBranches = computed(() => new Set(selectedReleaseRows.value.map(row => links.value[row.work_item_id].branch_ref)).size);
     const allReleasesSelected = computed(() => selectableReleases.value.length > 0 && selectedReleaseRows.value.length === selectableReleases.value.length);
     const releaseRangePending = computed(() => !loadedReleaseRange.value || releaseStart.value !== loadedReleaseRange.value.start || releaseEnd.value !== loadedReleaseRange.value.end);
-    const releaseSelectionLocked = computed(() => busy.value || props.locked || !!editor.value || developing.value || releaseRangePending.value);
+    const releaseSelectionLocked = computed(() => busy.value || props.locked || !!editor.value || releaseRangePending.value);
     watch([releaseRows, releaseStart, releaseEnd, links, linksReady], () => { selectedReleases.value = []; }, { flush: 'sync' });
     async function readReleaseSchedule(range, filter = '') {
       let result;
@@ -275,7 +277,7 @@ const SchedulePanel = {
     }
     function refreshRelease() {
       if (editor.value || props.locked) return;
-      return run(async () => {
+      return run('读取上线需求', async () => {
         await readLinks();
         await readReleaseSchedule({ start: releaseStart.value, end: releaseEnd.value });
       });
@@ -289,7 +291,7 @@ const SchedulePanel = {
       if (loadedReleaseRange.value?.start === preset.start && loadedReleaseRange.value?.end === preset.end) {
         releaseFilter.value = preset.id; return;
       }
-      return run(async () => {
+      return run('读取上线需求', async () => {
         await readLinks();
         await readReleaseSchedule({ start: preset.start, end: preset.end }, preset.id);
       });
@@ -307,11 +309,11 @@ const SchedulePanel = {
       if (releaseSelectionLocked.value || !selectedReleaseRows.value.length) return;
       if (selectedReleaseBranches.value > 30) { showError('每批最多合并 30 个分支，请减少勾选后再试。'); return; }
       const tasks = selectedReleaseRows.value.map(row => ({ work_item_id: row.work_item_id, ref: links.value[row.work_item_id].branch_ref }));
-      return run(() => props.mergeRelease(tasks));
+      return run('检查批量合并分支', () => props.mergeRelease(tasks));
     }
     function openLink(row) {
       if (busy.value || props.locked) return;
-      return run(async () => {
+      return run('读取需求分支关联', async () => {
         const overview = await props.api('overview');
         await readLinks();
         if (!linksReady.value) return;
@@ -325,7 +327,7 @@ const SchedulePanel = {
     }
     function saveLink(unlink = false) {
       if (busy.value || props.locked || !linkRow.value || (!unlink && !linkValid.value)) return;
-      return run(async () => {
+      return run(unlink ? '解除需求分支关联' : '保存需求分支关联', async () => {
         const value = await props.api('task-links/bind', { work_item_id: linkRow.value.work_item_id,
           ref: unlink ? '' : linkRef.value, expected_ref: linkExpected.value, confirmed: true });
         if (value.warning) throw new Error(value.warning);
@@ -346,7 +348,7 @@ const SchedulePanel = {
           message: '重新读取此需求并生成新计划？\n将新建 Codex 会话，保留旧会话及已有代码，不自动继续开发。\n若旧会话仍在开发，请先停止旧任务，避免同时修改同一 worktree。' })) return;
         if (stopped || busy.value || props.locked || !developmentReady.value || developing.value || development.value[row.work_item_id]?.url !== previousUrl) return;
       }
-      return run(async () => {
+      return run('启动 Codex 需求读取', async () => {
         try {
           const request = { work_item_id: row.work_item_id };
           if (restart) request.restart_from = previousUrl;
@@ -362,7 +364,7 @@ const SchedulePanel = {
       });
     }
     async function edit(row) {
-      await run(async () => {
+      await run('读取排期详情', async () => {
         const value = await props.api('schedule/detail', { work_item_id: row.work_item_id, node_id: row.node_id });
         row.url = value.url;
         readDrafts(value.user, true);
@@ -378,7 +380,7 @@ const SchedulePanel = {
     }
     function completeNode(row) {
       if (locked.value || editor.value || !data.value?.can_complete_node || !row.editable || row.passed) return;
-      return run(async () => {
+      return run('完成开发节点', async () => {
         const result = await props.api('schedule/complete-node', {
           work_item_id: row.work_item_id, node_id: row.node_id, user_key: data.value.user.key
         });
@@ -401,7 +403,7 @@ const SchedulePanel = {
       if (busy.value) return;
       const page = window.open('about:blank', '_blank');
       if (page) page.opener = null;
-      return run(async () => {
+      return run('读取需求链接', async () => {
         try {
           const value = await props.api('schedule/link', { work_item_id: row.work_item_id });
           row.url = value.url;
@@ -413,7 +415,7 @@ const SchedulePanel = {
     function clear() { if (!busy.value && !pendingDraft.value) { draft.value = { start: '', end: '', points: '', actual: '' }; plan.value = null; } }
     function preview() {
       if (!editor.value || pendingDraft.value) return;
-      return run(async () => {
+      return run('预览排期修改', async () => {
         plan.value = null;
         plan.value = await props.api('schedule/preview', { work_item_id: editor.value.work_item_id,
           node_id: editor.value.node_id, fingerprint: editor.value.fingerprint, values: { ...draft.value } });
@@ -421,12 +423,14 @@ const SchedulePanel = {
     }
     function save() {
       if (!plan.value || busy.value) return;
-      return run(async () => {
-        const id = plan.value.plan; plan.value = null;
-        const result = await props.api('schedule/save', { plan: id });
+      return run('保存排期并核验', async () => {
+        let result;
+        try { result = await props.api('schedule/save', { plan: plan.value.plan }); }
+        finally { plan.value = null; }
         removeStoredDraft(); pendingDraft.value = null;
         editor.value = null;
         props.showMessage(result.message);
+        busyLabel.value = '刷新开发排期';
         try { await readSchedule(); }
         catch (e) { showError('保存已回读核验，但列表刷新失败：' + e.message); }
       });
@@ -448,7 +452,7 @@ const SchedulePanel = {
       releaseRows, releasePresets, releaseBranchIssue, selectableReleases, selectedReleaseRows, selectedReleaseBranches, allReleasesSelected,
       releaseRangePending, releaseSelectionLocked, refreshRelease, chooseReleasePreset, switchScheduleView, toggleAllReleases, mergeSelectedReleases,
       rowFilter, rowFilters, refreshedAt, loadedRange, localDrafts, pendingDraft, draftWarning, draftSaved, draftDirty, hasDraft, restoreDraft, discardDraft, requestLeave, moreId, moreToggled, selectMore,
-      rows, busy, editor, draft, plan, development, developmentReady, developmentError, developing,
+      rows, busy, operationProgress, editor, draft, plan, development, developmentReady, developmentError, developing,
       links, linksReady, linksError, readLinks, linkDialog, linkRow, linkRef, linkSearch, linkExpected, linkOptions, linkValid, locked, openLink, saveLink, openLinkedBranch,
       startDevelopment, display, formatTotal, refresh, week, shiftWeek, edit, completeNode, cancel, openItem, clear, preview, save };
   },
@@ -471,8 +475,6 @@ const SchedulePanel = {
       <div v-if="linksError" class="notice warning" role="status">{{ linksError }}</div>
       <p v-if="draftWarning" class="notice warning" role="status">{{ draftWarning }}</p>
       <p v-if="focusTask && search===focusTask.id" class="hint" role="status">正在定位需求 {{ focusTask.id }}；搜索仅覆盖已加载的排期，无结果时请调整日期范围后查询。</p>
-      <p v-if="developing" class="loading" role="status">Codex 正在对应项目中自动运行本地 skill；读取结束后打开计划会话，集中确认计划与实施权限范围。</p>
-      <p v-if="busy" class="loading" role="status">正在读取或保存数据，请稍候…</p>
       <div class="schedule-filters schedule-views" role="group" aria-label="排期视图">
         <button @click="switchScheduleView('schedule')" :aria-pressed="scheduleView==='schedule'" :disabled="busy || locked || !!editor">开发排期</button>
         <button @click="switchScheduleView('release')" :aria-pressed="scheduleView==='release'" :disabled="busy || locked || !!editor">版本上线</button>

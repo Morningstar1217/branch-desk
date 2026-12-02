@@ -124,12 +124,28 @@ final class BridgeTask: @unchecked Sendable {
     }
 }
 
+private final class TitlebarDragView: NSView {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
+private struct WindowChrome: Decodable {
+    let appearance: String
+    let x: CGFloat
+    let y: CGFloat
+    let width: CGFloat
+    let height: CGFloat
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     private var window: NSWindow!
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var webView: WKWebView!
+    private var titlebarBrand: TitlebarDragView!
+    private var titlebarGap: TitlebarDragView!
     private var overlay: NSView!
     private var statusLabel: NSTextField!
     private var detailLabel: NSTextField!
@@ -261,12 +277,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func makeWindow() {
+        let titlebarInset = 104
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 840),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
         window.title = "Branch Desk"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.backgroundColor = .windowBackgroundColor
         window.minSize = NSSize(width: 860, height: 600)
+        if !window.setFrameUsingName("BranchDeskMainWindow") { window.center() }
         window.setFrameAutosaveName("BranchDeskMainWindow")
-        window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self
         let configuration = WKWebViewConfiguration()
@@ -275,17 +297,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "copyText")
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "chooseProjectDirectory")
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "connectProject")
+        configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "syncWindowChrome")
         configuration.userContentController.addUserScript(WKUserScript(
             source: """
             window.branchDeskDesktop = {
                 copyText: text => window.webkit.messageHandlers.copyText.postMessage(text),
                 chooseProjectDirectory: () => window.webkit.messageHandlers.chooseProjectDirectory.postMessage(''),
-                connectProject: id => window.webkit.messageHandlers.connectProject.postMessage(id)
+                connectProject: id => window.webkit.messageHandlers.connectProject.postMessage(id),
+                syncWindowChrome: layout => window.webkit.messageHandlers.syncWindowChrome.postMessage(layout)
             };
             (() => {
                 const mark = () => {
                     if (!document.documentElement) return false;
-                    document.documentElement.classList.add('branch-desk-desktop');
+                    document.documentElement.classList.add('branch-desk-desktop', 'branch-desk-integrated-titlebar');
+                    document.documentElement.style.setProperty('--native-titlebar-inset', '\(titlebarInset)px');
                     return true;
                 };
                 if (!mark()) {
@@ -341,9 +366,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                                      stack.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
                                      stack.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
                                      stack.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 30)])
+        // Only the noninteractive brand area moves the window. Leave WebKit controls clickable.
+        titlebarBrand = TitlebarDragView()
+        content.addSubview(titlebarBrand)
+        titlebarBrand.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([titlebarBrand.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: CGFloat(titlebarInset)),
+                                     titlebarBrand.topAnchor.constraint(equalTo: content.topAnchor),
+                                     titlebarBrand.widthAnchor.constraint(equalToConstant: 120),
+                                     titlebarBrand.heightAnchor.constraint(equalToConstant: 46)])
+        titlebarGap = TitlebarDragView(frame: .zero)
+        content.addSubview(titlebarGap)
+    }
+
+    private func syncTitlebar(fullScreen: Bool) {
+        titlebarBrand.isHidden = fullScreen
+        titlebarGap.isHidden = fullScreen
+        webView.evaluateJavaScript("document.documentElement?.classList.toggle('branch-desk-native-full-screen', \(fullScreen))",
+                                   completionHandler: nil)
+    }
+
+    private func syncWindowChrome(_ text: String) -> Bool {
+        guard text.utf8.count <= 512, let content = window.contentView,
+              let chrome = try? JSONDecoder().decode(WindowChrome.self, from: Data(text.utf8)),
+              ["system", "light", "dark"].contains(chrome.appearance),
+              chrome.x >= 0, chrome.y >= 0, chrome.width >= 0, chrome.height >= 0,
+              chrome.y + chrome.height <= 110 else { return false }
+        window.appearance = chrome.appearance == "system" ? nil :
+            NSAppearance(named: chrome.appearance == "light" ? .aqua : .darkAqua)
+        let area = NSRect(x: chrome.x, y: content.bounds.height - chrome.y - chrome.height,
+                          width: chrome.width, height: chrome.height)
+        let visible = area.intersection(content.bounds)
+        titlebarGap.frame = visible.isEmpty ? .zero : visible
+        return true
     }
 
     private func showStatus(_ title: String, detail: String, busy: Bool, allowStart: Bool) {
+        titlebarGap.frame = .zero
         overlay.isHidden = false
         statusLabel.stringValue = title
         detailLabel.stringValue = detail
@@ -356,7 +414,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func returnToPage() {
-        if loadedWorkbench && !connecting { overlay.isHidden = true }
+        if loadedWorkbench && !connecting {
+            overlay.isHidden = true
+            webView.evaluateJavaScript("window.dispatchEvent(new Event('branch-desk:chrome-ready'))", completionHandler: nil)
+        }
     }
 
     @objc private func startService() {
@@ -517,11 +578,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else { decisionHandler(.allow) }
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
+        syncTitlebar(fullScreen: window.styleMask.contains(.fullScreen))
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         loadedWorkbench = true
+        syncTitlebar(fullScreen: window.styleMask.contains(.fullScreen))
         overlay.isHidden = true
-        webView.evaluateJavaScript("window.dispatchEvent(new Event('branch-desk:activate'))", completionHandler: nil)
+        webView.evaluateJavaScript("window.dispatchEvent(new Event('branch-desk:chrome-ready')); window.dispatchEvent(new Event('branch-desk:activate'))", completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -595,6 +662,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             return
         }
+        if message.name == "syncWindowChrome" {
+            replyHandler(syncWindowChrome(text), nil)
+            return
+        }
         guard message.name == "copyText" else { replyHandler(nil, "未知工作台请求。") ; return }
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(text, forType: .string) { replyHandler(true, nil) }
@@ -631,6 +702,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "确定")
         alert.beginSheetModal(for: window) { completionHandler($0 == .alertSecondButtonReturn ? input.stringValue : nil) }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        syncTitlebar(fullScreen: true)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        syncTitlebar(fullScreen: false)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

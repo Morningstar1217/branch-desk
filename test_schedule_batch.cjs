@@ -86,7 +86,8 @@ function fixture(selectedPath = '/two') {
   const editor = fixture(); editor.app.schedulePanel.value.editor = {};
   await assert.rejects(editor.app.mergeRelease(editor.tasks), /完成或取消/);
   const developing = fixture(); developing.app.schedulePanel.value.developing = true;
-  await assert.rejects(developing.app.mergeRelease(developing.tasks), /完成或取消/);
+  await developing.app.mergeRelease(developing.tasks);
+  assert.deepEqual(Array.from(developing.batch.targets.value), ['refs/heads/pre']);
   const modal = fixture(); modal.dialogOpen = true;
   await assert.rejects(modal.app.mergeRelease(modal.tasks), /完成或取消/);
   const changed = fixture(); changed.links.items[1].branch_ref = 'refs/heads/two';

@@ -228,6 +228,32 @@ function assertRowFeedback(f, role, expected) {
     assert.equal(success.calls[0].data.index, 9, 'The preview applies to the chosen failed row');
   } finally { success.close(); }
 
+  const extended = await fixture();
+  try {
+    extended.handlers['batch/resume/preview'] = async () => ({
+      plan: 'reviewed-extra', branch: 'task-10', path: '/fixture/task-10', head: 'b'.repeat(40),
+      remaining: 2, additional: ['ltvPreferences.ts'], additional_patch: '+restore preference',
+      files: 'M\tfile.vue', message: 'merge: reviewed repair'
+    });
+    await extended.app.previewResume(9);
+    await extended.tick();
+    const button = () => extended.render().find(({ node }) =>
+      node.type === 'button' && text(node).includes('确认提交并继续')).node;
+    assert(extended.render().some(({ node }) => node.type === 'li' && text(node) === 'ltvPreferences.ts'));
+    assert(extended.render().some(({ node }) => node.type === 'pre' && text(node) === '+restore preference'));
+    assert.equal(button().props.disabled, true);
+    await extended.app.resume();
+    assert.equal(extended.calls.length, 1);
+    extended.app.includeAdditional.value = true;
+    assert.equal(button().props.disabled, false);
+    extended.handlers['batch/resume'] = async () => clone(extended.serverJob);
+    await button().props.onClick();
+    assert.deepEqual(clone(extended.calls.find(call => call.route === 'batch/resume').data),
+      { plan: 'reviewed-extra', confirm_additional: true });
+    await extended.app.previewResume(9);
+    assert.equal(extended.app.includeAdditional.value, false);
+  } finally { extended.close(); }
+
   for (const guard of ['disabled', 'running', 'unrecoverable', 'loading']) {
     const f = await fixture();
     try {
@@ -293,5 +319,5 @@ function assertRowFeedback(f, role, expected) {
       assert(!f.calls.some(call => ['batch/start', 'commit', 'push'].includes(call.route)));
     } finally { f.close(); }
   }
-  console.log('Batch UI checks passed: branch reselection, sync target selection and limits, tenth-row progress/errors, retry, cancellation, preview focus, guards and batch replacement.');
+  console.log('Batch UI checks passed: branch selection, row feedback, retries, preview focus, additional file consent and batch guards.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -8,6 +8,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
+from development import DevelopmentLauncher
 from server import GIT, GuardError
 import test_server
 
@@ -322,6 +323,43 @@ class MergePreparationChecks(unittest.TestCase):
         self.assertEqual(self.repo.snapshot(self.target), before)
         self.resolver_start.assert_not_called()
 
+    def test_development_scope_uses_merge_targets_and_pins_review_refs_before_fetch(self):
+        directory = Path(self.temp.name) / 'development worktree'
+        branch = 'M-123-development'
+        ref = 'refs/heads/' + branch
+        origin_master = 'refs/remotes/origin/master'
+        self.cmd('worktree', 'add', '-b', branch, '--', str(directory), self.base)
+        self.cmd('update-ref', origin_master, self.base)
+        self.remote_command('update-ref', 'refs/heads/master', self.incoming)
+        self.remote_command('update-ref', 'refs/heads/target', self.incoming)
+        self.repo.development = development = DevelopmentLauncher(self.repo, None)
+        review = development.review_scope('123')
+        development.jobs['123'] = dict(public={'status': 'running'}, review=review)
+
+        with self.assertRaisesRegex(ValueError, '开发读取'):
+            self.prepare(targets=[*self.targets, ref])
+        self.assertEqual(self.cmd('rev-parse', origin_master), self.base)
+        self.assertEqual(self.cmd('rev-parse', 'target'), self.base)
+
+        prepared = self.prepare(sources=[ref])
+        self.assertEqual(prepared['updates'][0]['status'], 'updated')
+        self.assertEqual(self.cmd('rev-parse', origin_master), self.incoming)
+        self.assertEqual(review['refs'][origin_master], self.base)
+        self.assertEqual(self.cmd('rev-parse', ref), self.base)
+
+        plan = self.repo.batch.preview(dict(mode='sync', sources=self.sources, targets=[*self.targets, ref]))
+        with self.assertRaisesRegex(ValueError, '开发读取'):
+            self.repo.batch.start(plan['plan'], True)
+        self.assertIsNone(self.repo.batch.status())
+        self.assertIn(plan['plan'], self.repo.batch.plans)
+
+        source_tip = self.advance_source()
+        plan = self.batch_plan()
+        result = self.finish_batch(plan)
+        self.assertEqual(result['status'], 'succeeded', result)
+        self.cmd('merge-base', '--is-ancestor', source_tip, 'target')
+        self.assertEqual(self.cmd('rev-parse', ref), self.base)
+
 
 class MergePreparationRequestChecks(unittest.TestCase):
     def handler(self, route, data):
@@ -333,11 +371,10 @@ class MergePreparationRequestChecks(unittest.TestCase):
         handler.rfile = io.BytesIO(body)
         handler.reply = Mock()
         handler.server.repo = SimpleNamespace(batch=Mock(), prepare_merges=Mock(return_value={'status': 'ready'}), preview=Mock())
-        handler.server.development = SimpleNamespace(status=lambda: {})
         handler.server.services = SimpleNamespace()
         return handler
 
-    def test_prepare_route_is_authenticated_and_respects_development_guard(self):
+    def test_prepare_route_is_authenticated(self):
         payload = {'sources': ['refs/heads/incoming'], 'targets': ['refs/heads/target']}
         handler = self.handler('merge/prepare', payload)
         handler.do_POST()
@@ -345,11 +382,6 @@ class MergePreparationRequestChecks(unittest.TestCase):
         handler.reply.assert_called_once_with(200, {'status': 'ready'})
         handler = self.handler('merge/prepare', payload)
         handler.headers['X-Session-Token'] = 'wrong'
-        handler.do_POST()
-        handler.server.repo.prepare_merges.assert_not_called()
-        self.assertEqual(handler.reply.call_args.args[0], 400)
-        handler = self.handler('merge/prepare', payload)
-        handler.server.development.status = lambda: {'task': {'status': 'running'}}
         handler.do_POST()
         handler.server.repo.prepare_merges.assert_not_called()
         self.assertEqual(handler.reply.call_args.args[0], 400)

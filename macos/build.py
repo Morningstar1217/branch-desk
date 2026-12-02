@@ -75,7 +75,7 @@ def build(repo, output, python):
         shutil.copy2(APP / 'macos' / 'desktop_bridge.py', resources)
         info = dict(CFBundleName='Branch Desk', CFBundleDisplayName='Branch Desk',
                     CFBundleIdentifier='local.branchdesk.desktop', CFBundleExecutable='BranchDesk',
-                    CFBundlePackageType='APPL', CFBundleShortVersionString='0.2.0', CFBundleVersion='20261029.1',
+                    CFBundlePackageType='APPL', CFBundleShortVersionString='0.2.3', CFBundleVersion='20261201.3',
                     CFBundleIconFile='AppIcon', LSMinimumSystemVersion='13.0', NSHighResolutionCapable=True,
                     NSDocumentsFolderUsageDescription='用于读取你在“文稿”中的 Branch Desk 工作台及运行状态。',
                     NSDesktopFolderUsageDescription='用于读取你选择的桌面 Git 仓库与工作区。',

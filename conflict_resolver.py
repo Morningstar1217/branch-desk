@@ -138,20 +138,22 @@ class ConflictResolver:
                           "refs/heads/", "refs/remotes/", "refs/tags/", literal=True)[1]
         return dict(line.split(' ', 1) for line in output.split('\n') if line)
 
-    def protected(self, path, files, *, include_refs=True):
+    def protected(self, path, files, *, include_refs=True, include_worktree=True):
         exclusions = [":(top,literal,exclude)" + f for f in files]
-        index = self.git(path, "ls-files", "--stage", "-z")[1]
-        flags = self.git(path, "ls-files", "-v", "-z")[1]
+        index = self.git(path, "ls-files", "--stage", "-z", literal=True)[1]
+        flags = self.git(path, "ls-files", "-v", "-z", literal=True)[1]
         index = "\0".join(x for x in index.split("\0") if x and x.partition("\t")[2] not in files)
         flags = "\0".join(x for x in flags.split("\0") if x and x[2:] not in files)
         values = [index, flags]
-        for args in (("diff", "--no-ext-diff", "--no-textconv", "--binary"),
-                     ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary"),
-                     ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")):
-            values.append(self.git(path, *args, "--", ".", *exclusions)[1])
+        values.append(self.git(path, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary",
+                               "--", ".", *exclusions, literal=True)[1])
+        if include_worktree:
+            for args in (("diff", "--no-ext-diff", "--no-textconv", "--binary"),
+                         ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")):
+                values.append(self.git(path, *args, "--", ".", *exclusions, literal=True)[1])
         if include_refs:
             values.append(self.ref_tips(path))
-        values.append(self.git(path, "config", "--local", "--null", "--list")[1])
+        values.append(self.git(path, "config", "--null", "--list", literal=True)[1])
         return hashlib.sha256(json.dumps(values, ensure_ascii=True).encode()).hexdigest()
 
     def identity(self, path):

@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -248,19 +247,18 @@ class ForceBranchDeleteChecks(unittest.TestCase):
 
 
 class BranchDeleteRequestChecks(unittest.TestCase):
-    def test_auth_jobs_and_only_reviewed_arguments_are_forwarded(self):
+    def test_auth_and_only_reviewed_arguments_are_forwarded(self):
         for preview in (True, False):
-            for token, running in [('wrong', False), ('test-token', True), ('test-token', False)]:
+            for token in ('wrong', 'test-token'):
                 handler = test_server.RequestChecks.handler(self, {'Host': '127.0.0.1:8123', 'X-Session-Token': token, 'Content-Type': 'application/json'})
                 handler.path = '/api/branch/delete' + ('/preview' if preview else '')
                 body = json.dumps({'ref': 'refs/heads/incoming', 'plan': 'reviewed', 'confirmation': True, 'force': True}).encode()
                 handler.headers['Content-Length'] = str(len(body));handler.rfile = io.BytesIO(body)
                 handler.server.repo = Mock()
-                handler.server.development = SimpleNamespace(status=lambda: {'id': {'status': 'running' if running else 'ready'}})
                 replies=[];handler.reply=lambda *args: replies.append(args)
                 handler.do_POST()
                 method = handler.server.repo.preview_branch_delete if preview else handler.server.repo.delete_branch
-                if token == 'test-token' and not running:
+                if token == 'test-token':
                     self.assertEqual(replies[0][0], 200)
                     if preview:method.assert_called_once_with('refs/heads/incoming', force=True)
                     else:method.assert_called_once_with('reviewed', confirmation=True)

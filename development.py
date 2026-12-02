@@ -47,6 +47,41 @@ class DevelopmentLauncher:
             if self.history.warning:
                 public['warning'] = self.history.warning
 
+    def review_scope(self, identifier):
+        saved = self.history.tasks(self.schedule.space_id).get(identifier, {}) if self.history else {}
+        refs = {item['ref']: item['sha'] for item in self.repo.refs()}
+        branch_ref = saved.get('branch_ref', '')
+        if not branch_ref:
+            prefix = 'refs/heads/M-' + identifier
+            matches = [ref for ref in refs if ref == prefix or ref.startswith(prefix + '-')]
+            if len(matches) == 1:
+                branch_ref = matches[0]
+        trees = self.repo.worktrees()
+        linked = [tree for tree in trees if branch_ref and 'refs/heads/' + tree['branch'] == branch_ref
+                  and not tree['missing']]
+        tree = linked[0] if len(linked) == 1 else next(tree for tree in trees if tree['path'] == self.repo.root)
+        path = self.repo.target(tree['path'])
+        checkout_ref = 'refs/heads/' + tree['branch'] if tree['branch'] else ''
+        reference_refs = (branch_ref, checkout_ref, 'refs/remotes/origin/master', 'refs/remotes/origin/main',
+                          'refs/remotes/origin/' + branch_ref.removeprefix('refs/heads/'),
+                          'refs/remotes/origin/' + tree['branch'])
+        snapshot = {ref: refs[ref] for ref in reference_refs if ref in refs}
+        if checkout_ref and tree['head']:
+            snapshot[checkout_ref] = tree['head']
+        return dict(path=path, head=tree['head'], branch_ref=branch_ref, checkout_ref=checkout_ref,
+                    refs=snapshot)
+
+    def guard_worktree(self, path=None, ref=None):
+        path = str(Path(path).resolve()) if isinstance(path, str) and path else None
+        with self.lock:
+            for job in self.jobs.values():
+                if job['public']['status'] != 'running':
+                    continue
+                review = job['review']
+                if path == review['path'] or (ref and ref in (review['branch_ref'], review['checkout_ref'])):
+                    label = (ref or review['checkout_ref']).removeprefix('refs/heads/') or Path(review['path']).name
+                    raise ValueError(f'「{label}」正在进行开发读取，请等待该任务结束后重试。')
+
     def start(self, data):
         self.schedule.ensure_enabled()
         identifier = self.schedule.identifier(data.get('work_item_id'))
@@ -83,11 +118,13 @@ class DevelopmentLauncher:
                 raise ScheduleError('读取受阻：FeishuProjectMcp 的需求读取工具未启用，请检查工具权限。')
             # Keep the conversation in the registered project; the skill manages worktrees later.
             path = self.repo.target(self.repo.root)
+            review = self.review_scope(identifier)
+            self.repo.resolver.guard(review['path'])
             directory = Path(tempfile.mkdtemp(prefix='worktree-merge-development-'))
             public = dict(work_item_id=identifier, status='running', summary=f'正在 {Path(path).name} 项目中自动运行本地 skill、读取需求并生成计划…',
                           url='', warning='')
-            job = dict(public=public, process=None, worker=None, tools=tools)
-            context = dict(**requirement, path=path,
+            job = dict(public=public, process=None, worker=None, tools=tools, review=review)
+            context = dict(**requirement, path=path, review=review,
                            read_status_file=str(directory / 'read-status.json'))
             if restart_from:
                 public['previous_url'] = restart_from
@@ -108,11 +145,15 @@ class DevelopmentLauncher:
 
     @staticmethod
     def prompt(context, skill):
+        review = context['review']
         return f'''$lark-requirement-frontend-dev
 {context['url']}
 
 请实际读取本机 skill：{skill}，按其流程审查和命名会话，直接以正常中文 Markdown 回复。
-项目目录：{context['path']}。从此项目审查，按 skill 查找已有需求 worktree；本轮不创建或切换 worktree。
+项目目录：{context['path']}。本轮检查工作区文件和未提交改动的唯一目录：{review['path']}，启动时 HEAD：{review['head']}。
+启动时选定的需求引用：{review['branch_ref'] or '无唯一需求分支'}。未检出该引用时，工作区文件属于当前检出的基线，需求分支已提交内容按下面的 SHA 查。
+用于本轮代码审查的引用快照：{json.dumps(review['refs'], ensure_ascii=False)}。比较分支或读取规范时使用对应的固定 SHA，避免并行 fetch 改变审查基线。
+本轮只读上述 worktree 的可变文件，跳过其他 worktree（包括该目录下嵌套的 worktree）；不创建或切换 worktree。
 本轮自动完成只读需求审查和开发计划，不修改业务代码、索引、Git 配置、分支、飞书数据，不启停服务、不提交推送。
 需求与关联文档通过接口读取，必要分页读全；不使用浏览器插件或浏览器控制工具获取信息，不绕过权限拒绝。必要正文读取失败时明确报告缺口，不自动改用网页采集。
 原型按 analyze-web-prototype 静态读取；静态资料不足时列入计划缺口，不操作浏览器。

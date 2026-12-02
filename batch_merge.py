@@ -116,9 +116,12 @@ class BatchMerger:
             self.repo.resolver.guard()
             if auto_commit is not True:
                 raise ValueError('请确认允许创建本地合并提交；不会自动推送。')
-            plan = self.plans.pop(identifier, None) if isinstance(identifier, str) else None
+            plan = self.plans.get(identifier) if isinstance(identifier, str) else None
             if not plan or time.monotonic() - plan['time'] >= 600:
                 raise ValueError('批量预览已失效，请重新预览。')
+            for target in plan['targets']:
+                self.repo.guard_development(target['path'], 'refs/heads/' + target['branch'])
+            self.plans.pop(identifier)
             if self._targets([t['ref'] for t in plan['targets']]) != plan['targets'] or any(
                     self.repo.source(ref) != sha for ref, sha in plan['sources'].items()):
                 raise ValueError('预览后分支或工作区已变化，请重新预览。')
@@ -199,7 +202,8 @@ class BatchMerger:
             raise ValueError('执行前来源或目标状态已变化，已停止。')
         self._check_stop()
         self.repo.plans[preview['plan']].update(remote_context=plan.get('remote_context'),
-            parallel=sync_refs is not None, check_refs=sync_refs.check if sync_refs else None)
+            parallel=sync_refs is not None, check_refs=sync_refs.check if sync_refs else None,
+            batch_scope=lambda conflicts: self._scope(row, conflicts, parallel=sync_refs is not None))
         return self.repo.merge(preview['plan'])
 
     def _scope(self, row, conflicts=(), *, parallel=False):
@@ -207,7 +211,9 @@ class BatchMerger:
         files = set(self.repo.resolver.git(path, 'diff', '--cached', '--name-only', '-z', 'HEAD', '--')[1].split('\0')) - {''}
         files.update(conflicts)
         # Sync checks shared refs separately from the per-worktree fingerprint.
-        return dict(files=sorted(files), protected=self.repo.resolver.protected(path, files, include_refs=not parallel))
+        protect = self.repo.resolver.protected
+        return dict(files=sorted(files), protected=protect(path, files, include_refs=not parallel),
+                    protected_index=protect(path, files, include_refs=not parallel, include_worktree=False))
 
     def _wait_resolution(self, row, *, drain=False):
         while True:
@@ -280,9 +286,11 @@ class BatchMerger:
                 result = dict(kind='pending', state=state) if resume else self._merge_row(plan, row, state)
                 if result['kind'] in ('conflicts', 'pending'):
                     stage = 'resolve' if result['kind'] == 'conflicts' else 'commit'
-                    scope = self._scope(row, result['state']['conflicts'])
+                    scope = result.get('batch_scope') or self._scope(row, result['state']['conflicts'])
                 self._ready_to_commit(row, result)
                 stage = 'commit'
+                if scope and self.repo.resolver.protected(row['path'], scope['files']) != scope['protected']:
+                    raise ValueError('原合并范围外有改动，请检查修复后继续。')
                 expected[row['target_ref']] = self._commit_row(row, state, result)
                 with self.lock:
                     self.recoveries.pop(index, None)
@@ -303,7 +311,7 @@ class BatchMerger:
             result = self._merge_row(plan, row, state, sync_refs=sync_refs)
             if result['kind'] in ('pending', 'conflicts'):
                 stage = 'resolve' if result['kind'] == 'conflicts' else 'commit'
-                scope = self._scope(row, result['state']['conflicts'], parallel=True)
+                scope = result['batch_scope']
             self._ready_to_commit(row, result, parallel=True)
             if result['kind'] != 'unchanged':
                 # Bind the result to the exact index used for the commit phase.
@@ -419,18 +427,19 @@ class BatchMerger:
                 with self.lock:
                     scope = self.recoveries.get(index)
             include_refs = plan['mode'] != 'sync'
-            if not scope or self.repo.resolver.protected(path, scope['files'], include_refs=include_refs) != scope['protected']:
+            if not scope or (self.repo.resolver.protected(path, scope['files'], include_refs=include_refs) != scope['protected']
+                             and not self._additional_files(path, scope, include_refs=include_refs)):
                 return
             with self.lock:
-                self.recoveries[index] = dict(plan=plan, expected=copy.deepcopy(expected), index=index, path=path,
-                    identity=identity, files=scope['files'], stage=stage, error=error, protected=scope['protected'])
+                self.recoveries[index] = dict(scope, plan=plan, expected=copy.deepcopy(expected), index=index,
+                    path=path, identity=identity, stage=stage, error=error)
                 row['recoverable'] = True
         except Exception:
             # An uncertain Git result must never become an automatic retry.
             with self.lock:
                 self.recoveries.pop(index, None)
 
-    def _recoverable(self, identifier, index=None):
+    def _recoverable(self, identifier, index=None, *, review_additional=False):
         self.guard()
         self.repo.resolver.guard()
         if index is None and len(self.recoveries) == 1:
@@ -438,9 +447,9 @@ class BatchMerger:
         failure = self.recoveries.get(index) if type(index) is int else None
         if not failure or not self.job or self.job['id'] != identifier or self.job['status'] not in ('failed', 'stopped'):
             raise ValueError('此失败没有可安全续跑的现场，请重新读取当前工作区。')
-        return self._verify_failure(failure)
+        return self._verify_failure(failure, review_additional=review_additional)
 
-    def _verify_failure(self, failure):
+    def _verify_failure(self, failure, *, review_additional=False):
         path = failure['path']
         row = self.job['rows'][failure['index']]
         sync = failure['plan']['mode'] == 'sync'
@@ -449,26 +458,61 @@ class BatchMerger:
             raise ValueError('原待提交合并现场已结束或改变（可能已提交或中止），不能继续旧批次；'
                              '请刷新进度，重新选择尚未完成的分支并预览。')
         if (state['branch'] != row['target'] or state['head'] != failure['identity'][2].strip() or
-                not state['upstream_ok'] or self.repo.resolver.identity(path) != failure['identity'] or
-                self.repo.resolver.protected(path, failure['files'], include_refs=not sync) != failure['protected']):
-            raise ValueError('分支、合并来源、配置或修复范围外的内容已变化，未继续；请人工检查。')
+                not state['upstream_ok'] or self.repo.resolver.identity(path) != failure['identity']):
+            raise ValueError('目标分支、HEAD 或待合并提交已变化，不能继续旧批次。')
         if any(self.repo.source(ref) != sha for ref, sha in failure['plan']['sources'].items()):
             raise ValueError('来源引用已变化，不能继续旧批次，请重新预览。')
-        if sync:
-            return failure
-        for target in failure['plan']['targets']:
-            if target['ref'] == row['target_ref']:
-                continue
-            expected = failure['expected'].get(target['ref'])
-            if (self.repo.snapshot(target['path']) != expected if expected else self._targets([target['ref']]) != [target]):
-                raise ValueError('其他目标分支或工作区已变化，不能继续旧批次，请重新预览。')
-        return failure
+        if not sync:
+            for target in failure['plan']['targets']:
+                if target['ref'] == row['target_ref']:
+                    continue
+                expected = failure['expected'].get(target['ref'])
+                if (self.repo.snapshot(target['path']) != expected if expected else self._targets([target['ref']]) != [target]):
+                    raise ValueError('其他目标分支或工作区已变化，不能继续旧批次，请重新预览。')
+        additional = []
+        if self.repo.resolver.protected(path, failure['files'], include_refs=not sync) != failure['protected']:
+            additional = self._additional_files(path, failure, include_refs=not sync)
+            if not additional:
+                raise ValueError('Git 配置、引用、修复范围外的索引或未跟踪文件已变化，不能继续旧批次。')
+            if not review_additional:
+                raise ValueError('有清单外的文件修复，请先使用“检查修复并继续”审查其差异。')
+        return failure, additional
+
+    def _additional_files(self, path, scope, *, include_refs):
+        # Only worktree edits can extend the review. Keep the original index and metadata binding.
+        resolver = self.repo.resolver
+        if resolver.protected(path, scope['files'], include_refs=include_refs,
+                              include_worktree=False) != scope.get('protected_index'):
+            return []
+        git = resolver.git
+        if (git(path, 'ls-files', '--others', '--exclude-standard', '-z')[1] or
+                any(entry and (entry[0].islower() or entry[0] == 'S')
+                    for entry in git(path, 'ls-files', '-v', '-z')[1].split('\0'))):
+            return []
+        changed = git(path, 'diff', '--no-ext-diff', '--no-textconv', '--name-only',
+                      '--no-renames', '--ignore-submodules=none', '-z', '--', literal=True)[1].split('\0')
+        extra = sorted(set(changed) - set(scope['files']) - {''})
+        if not extra:
+            return []
+        paths = [':(top,literal)' + name for name in extra]
+        entries = git(path, 'ls-files', '--stage', '-z', '--', *paths)[1].split('\0')
+        if len(entries) != len(extra) + 1 or any(
+                entry.split()[0] not in ('100644', '100755') for entry in entries if entry):
+            return []
+        hooks = Path(git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks')[1].strip()).resolve()
+        for name in extra:
+            file = Path(path) / name
+            if (name == '.husky' or name.startswith('.husky/') or file.resolve().is_relative_to(hooks) or
+                    not file.is_file() or any(part.is_symlink() for part in (file, *file.parents) if part != Path(path)
+                                              and Path(path) in part.parents)):
+                return []
+        return extra
 
     def repair(self, identifier, index):
         with self.lock:
             if type(index) is not int:
                 raise ValueError('失败项已变化，请刷新批量结果。')
-            failure = self._recoverable(identifier, index)
+            failure, _ = self._recoverable(identifier, index)
             row = self.job['rows'][index]
             repair = self._start_repair(failure)
             self.resume_plans.clear()
@@ -478,6 +522,7 @@ class BatchMerger:
     def _start_repair(self, failure, *, open_on_finish=True):
         row = self.job['rows'][failure['index']]
         path = failure['path']
+        self.repo.guard_development(path)
         state = self.repo.snapshot(path)
         return self.repo.resolver.start_repair(path, state,
             dict(stage=failure['stage'], error=failure['error'], source=row['source'], source_sha=row['source_sha']),
@@ -485,57 +530,87 @@ class BatchMerger:
 
     def preview_resume(self, identifier, index=None):
         with self.lock:
-            failure = self._recoverable(identifier, index)
+            failure, additional = self._recoverable(identifier, index, review_additional=True)
             path = failure['path']
+            protect = self.repo.resolver.protected
+            fingerprint = protect(path, ())
+            files = sorted(set(failure['files']) | set(additional))
             for name in failure['files']:
                 file = Path(path) / name
                 if file.is_file() and not file.is_symlink() and re.search(
                         rb'^(?:<{7,} |\|{7,} |={7,}\r?$|>{7,} )', file.read_bytes(), re.MULTILINE):
                     raise ValueError('仍有冲突标记，请先修复：' + name)
+            additional_content = self.repo.resolution_content(path, additional)
             command = self.repo.resolver.git
             command(path, 'diff', '--check', 'HEAD', '--')
             branch = self.job['rows'][failure['index']]['target']
             message = self.repo.merge_message(branch, path, failure['identity'][2].strip(),
                                               [self.job['rows'][failure['index']]['source_sha']])
+            diff = ('diff', '--no-ext-diff', '--no-textconv', '--no-renames')
+            listing = command(path, *diff, '--name-status', 'HEAD', '--', display=True)[1]
+            stat = command(path, *diff, '--stat', 'HEAD', '--', display=True)[1]
+            patch = command(path, *diff, 'HEAD', '--', display=True)[1]
+            additional_patch = command(path, *diff, '--binary', 'HEAD', '--',
+                                       *[':(top,literal)' + name for name in additional], literal=True)[1] if additional else ''
+            content = self._resume_content(path)
+            sync = failure['plan']['mode'] == 'sync'
+            outside = protect(path, files, include_refs=not sync)
+            outside_index = protect(path, files, include_refs=not sync, include_worktree=False)
+            if (self._verify_failure(failure, review_additional=True)[1] != additional or
+                    protect(path, ()) != fingerprint):
+                raise ValueError('生成预览期间内容已变化，请重新检查修复。')
             token = secrets.token_urlsafe(24)
             self.resume_plans = {token: dict(batch=identifier, index=failure['index'], time=time.monotonic(),
-                fingerprint=self.repo.resolver.protected(path, ()), message=message,
-                content=self._resume_content(path))}
-            remaining = (1 + sum(row['status'] == 'pending' for row in self.job['rows']) if failure['plan']['mode'] == 'sync'
+                fingerprint=fingerprint, message=message, content=content, additional=additional,
+                additional_content=additional_content, files=files, outside=outside, outside_index=outside_index)}
+            remaining = (1 + sum(row['status'] == 'pending' for row in self.job['rows']) if sync
                          else len(self.job['rows']) - failure['index'])
             return dict(plan=token, path=path, branch=branch, head=failure['identity'][2].strip(), message=message,
-                files=command(path, 'diff', '--name-status', '--no-renames', 'HEAD', '--', display=True)[1],
-                stat=command(path, 'diff', '--stat', 'HEAD', '--', display=True)[1],
-                patch=command(path, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', 'HEAD', '--', display=True)[1],
+                files=listing, stat=stat, patch=patch, additional=additional, additional_patch=additional_patch,
                 remaining=remaining)
 
     def _resume_content(self, path):
-        patch = self.repo.resolver.git(path, 'diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--')[1]
-        return hashlib.sha256(patch.encode()).hexdigest()
+        patch = self.repo.resolver.git(path, 'diff', '--no-ext-diff', '--no-textconv', '--binary',
+                                      'HEAD', '--', literal=True)[1]
+        return hashlib.sha256(patch.encode(errors='surrogateescape')).hexdigest()
 
-    def resume(self, identifier):
+    def resume(self, identifier, confirm_additional=False):
         with self.lock:
-            reviewed = self.resume_plans.pop(identifier, None) if isinstance(identifier, str) else None
+            reviewed = self.resume_plans.get(identifier) if isinstance(identifier, str) else None
             if not reviewed or time.monotonic() - reviewed['time'] >= 600:
                 raise ValueError('继续预览已失效，请重新检查修复。')
-            failure = self._recoverable(reviewed['batch'], reviewed['index'])
+            failure, additional = self._recoverable(reviewed['batch'], reviewed['index'], review_additional=True)
+            if additional != reviewed['additional']:
+                raise ValueError('补充文件清单已变化，请重新检查修复。')
+            if additional and confirm_additional is not True:
+                raise ValueError('请确认将预览中的补充文件纳入本次合并。')
             path = failure['path']
             sync = failure['plan']['mode'] == 'sync'
+            self.repo.guard_development(path)
+            rows = self.job['rows']
+            pending = [row for row in rows if row['status'] == 'pending'] if sync else rows[failure['index'] + 1:]
+            for row in pending:
+                self.repo.guard_development(row['path'], 'refs/heads/' + row['target'])
+            self.resume_plans.pop(identifier)
             if self.repo.resolver.protected(path, ()) != reviewed['fingerprint']:
                 raise ValueError('预览后内容已变化，请重新检查修复；未暂存或提交。')
-            paths = [':(top,literal)' + name for name in failure['files']]
+            if self.repo.resolution_content(path, additional) != reviewed['additional_content']:
+                raise ValueError('补充文件内容已变化，请重新检查修复；未暂存或提交。')
+            paths = [':(top,literal)' + name for name in reviewed['files']]
             if paths:
                 self.repo.resolver.git(path, 'add', '-A', '--', *paths)
-            if (self.repo.resolver.protected(path, failure['files'], include_refs=not sync) != failure['protected'] or
+            if (self.repo.resolver.protected(path, reviewed['files'], include_refs=not sync) != reviewed['outside'] or
                     self._resume_content(path) != reviewed['content']):
                 raise ValueError('确认暂存期间内容或范围外现场已变化，未提交，请检查后重新预览。')
             preview = self.repo.preview_commit(path, reviewed['message'])
             context = self.repo.commit_plans.pop(preview['plan'])['context']
             if (context['state']['head'] != failure['identity'][2].strip() or context['parents'] != [
                     self.job['rows'][failure['index']]['source_sha']] or
-                    self.repo.resolver.protected(path, failure['files'], include_refs=not sync) != failure['protected'] or
+                    self.repo.resolver.protected(path, reviewed['files'], include_refs=not sync) != reviewed['outside'] or
+                    self.repo.resolution_content(path, additional) != reviewed['additional_content'] or
                     self._resume_content(path) != reviewed['content']):
                 raise ValueError('待提交合并已变化，未继续；确认暂存的修复已保留。')
+            failure.update(files=reviewed['files'], protected=reviewed['outside'], protected_index=reviewed['outside_index'])
             self.stop.clear()
             self.job.update(status='running', summary='已确认修复，正在继续失败项及后续任务…')
             self._update(self.job['rows'][failure['index']], recoverable=False)

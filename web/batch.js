@@ -8,6 +8,7 @@ window.BatchDialog = (() => {
       const modal = ref(null), body = ref(null), mode = ref('all-in'), sources = ref([]), targets = ref([]);
       const sourceSearch = ref(''), targetSearch = ref(''), preview = ref(null);
       const job = ref(null), screen = ref('edit'), loading = ref(false), error = ref(''), pushPreview = ref(null), resumePreview = ref(null);
+      const includeAdditional = ref(false);
       const rowAction = ref(null);
       const combinations = ref([]), combinationName = ref(''), combinationNotice = ref(''), combinationWarning = ref('');
       let combinationRoot = '';
@@ -248,6 +249,7 @@ window.BatchDialog = (() => {
       async function previewResume(index) {
         if (running.value || loading.value || props.disabled || !recoverable(index)) return;
         loading.value = true; error.value = ''; resumePreview.value = null;
+        includeAdditional.value = false;
         rowAction.value = { index, label: '正在检查修复结果…' };
         try { resumePreview.value = await props.api('batch/resume/preview', { id: job.value.id, index }); }
         catch (e) { error.value = e.message; }
@@ -255,9 +257,12 @@ window.BatchDialog = (() => {
       }
       async function resume() {
         if (!resumePreview.value || running.value || loading.value || props.disabled) return;
-        const plan = resumePreview.value.plan; resumePreview.value = null;
+        const { plan, additional } = resumePreview.value;
+        if (additional?.length && !includeAdditional.value) return;
+        const confirmation = additional?.length ? { confirm_additional: true } : {};
+        resumePreview.value = null;
         loading.value = true; error.value = '';
-        try { setJob(await props.api('batch/resume', { plan })); await poll(); }
+        try { setJob(await props.api('batch/resume', { plan, ...confirmation })); await poll(); }
         catch (e) { error.value = e.message; await poll(); }
         finally { loading.value = false; }
       }
@@ -283,7 +288,7 @@ window.BatchDialog = (() => {
       }
       onMounted(poll);
       onUnmounted(() => { stopped = true; clearTimeout(timer); });
-      return { modal, body, step, mode, sources, targets, sourceSearch, targetSearch, preview, pushPreview, resumePreview, job, screen, loading, error, rowAction,
+      return { modal, body, step, mode, sources, targets, sourceSearch, targetSearch, preview, pushPreview, resumePreview, includeAdditional, job, screen, loading, error, rowAction,
         combinations, combinationName, combinationNotice, combinationWarning, saveCombination, applyCombination, removeCombination,
         running, queueRunning, title, parallelism, sourceOptions, targetOptions, targetRefsToAdd, ready, label, statusLabel, toggle, selectAllTargets, move, open, reselectBranches, generate, backToEdit, start, cancel, repair, reviewTarget, previewResume, resume, previewPush, push, showJob, poll };
     },
@@ -333,6 +338,12 @@ window.BatchDialog = (() => {
               <h3>提交说明</h3><pre class="diff" tabindex="0">{{ resumePreview.message }}</pre>
               <h3>将暂存并提交的文件</h3><pre class="diff" tabindex="0">{{ resumePreview.files || '无文件变更，将记录合并关系。' }}
 {{ resumePreview.stat }}</pre>
+              <template v-if="resumePreview.additional?.length">
+                <h3>原合并清单外的文件</h3>
+                <ul><li v-for="name in resumePreview.additional" :key="name" class="wrap">{{ name }}</li></ul>
+                <details class="commit-diff" open><summary>查看补充文件差异</summary><pre class="diff" tabindex="0">{{ resumePreview.additional_patch }}</pre></details>
+                <label><input v-model="includeAdditional" type="checkbox" :disabled="loading || running || disabled"> 将上述补充文件纳入本次合并</label>
+              </template>
               <details class="commit-diff"><summary>审查本次合并与修复差异</summary><pre class="diff" tabindex="0">{{ resumePreview.patch || '没有代码差异' }}</pre></details>
               <p class="hint">预览后内容变化会阻止继续；提交仍执行项目 hooks，失败会再次保留现场。</p>
             </section>
@@ -357,7 +368,7 @@ window.BatchDialog = (() => {
           </template>
           <template v-else-if="job">
             <p class="hint">关闭弹窗或刷新页面不会终止后台队列。重启工具不会自动续跑；失败后请先检查现场。</p>
-            <div v-if="resumePreview" class="batch-footer-actions"><button @click="resumePreview=null" :disabled="loading">返回结果</button><button class="primary" @click="resume" :disabled="loading || running || disabled">确认提交并继续 {{ resumePreview.remaining }} 项</button></div>
+            <div v-if="resumePreview" class="batch-footer-actions"><button @click="resumePreview=null" :disabled="loading">返回结果</button><button class="primary" @click="resume" :disabled="loading || running || disabled || (resumePreview.additional?.length && !includeAdditional)">确认提交并继续 {{ resumePreview.remaining }} 项</button></div>
             <div v-else-if="pushPreview" class="batch-footer-actions"><button @click="pushPreview=null" :disabled="loading">取消预览</button><button class="primary" @click="push" :disabled="loading || running">确认批量推送到同名远端</button></div>
             <div v-else class="batch-footer-actions"><button @click="poll" :disabled="loading">刷新进度</button><button v-if="job.status==='succeeded' && !running && job.push?.status!=='succeeded'" class="primary" @click="previewPush" :disabled="loading">{{ job.push ? '重新预览批量推送' : '批量推送' }}</button><button v-if="queueRunning" @click="cancel" :disabled="loading">停止后续任务</button><button v-else-if="!running" @click="reselectBranches" :disabled="loading || disabled">重新选择分支</button></div>
           </template>

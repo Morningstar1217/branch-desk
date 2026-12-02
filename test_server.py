@@ -227,6 +227,20 @@ class MergeChecks(unittest.TestCase):
                 self.assertEqual(result, {'branch': 'worktree-branch'})
         self.assertEqual(self.repo.snapshot(self.target), before)
 
+    def test_codex_conversation_only_blocks_the_worktree_with_a_running_resolution(self):
+        worktree = self.path / '.aidp' / 'worktrees' / 'other-branch'
+        self.cmd('worktree', 'add', '--no-track', '-b', 'other-branch', str(worktree), 'incoming')
+        self.repo.resolver.jobs[self.target] = {'public': {'status': 'running'}}
+        before = self.repo.snapshot(self.target)
+        with patch('server.open_codex') as open_codex:
+            with self.assertRaisesRegex(ValueError, 'Codex 任务正在运行'):
+                self.repo.open_codex_conversation(self.target, 'target')
+            open_codex.assert_not_called()
+            result = self.repo.open_codex_conversation(str(worktree), 'other-branch')
+            self.assertEqual(result, {'branch': 'other-branch'})
+            open_codex.assert_called_once()
+        self.assertEqual(self.repo.snapshot(self.target), before)
+
     def test_cached_remote_source_without_network_or_ref_changes(self):
         self.cmd("remote", "add", "origin", "/does-not-exist")
         self.cmd("update-ref", "refs/remotes/origin/master", self.incoming)
@@ -597,7 +611,7 @@ class RequestChecks(unittest.TestCase):
         handler.rfile, handler.path = io.BytesIO(body), '/api/' + route
         handler.server.repo = SimpleNamespace(batch=SimpleNamespace(guard=Mock()))
         handler.server.testing = SimpleNamespace(start=Mock(return_value={'status': 'running'}), status=Mock(return_value={}), guard=Mock())
-        handler.server.development = SimpleNamespace(status=lambda: {})
+        handler.server.development = SimpleNamespace(guard_worktree=Mock())
         handler.reply = Mock()
         return handler
 
@@ -605,6 +619,7 @@ class RequestChecks(unittest.TestCase):
         payload = {'path': '/fixture/worktree', 'branch': 'M-1-需求'}
         handler = self.branch_testing_handler('testing/start', payload)
         handler.do_POST()
+        handler.server.development.guard_worktree.assert_called_once_with(payload['path'])
         handler.server.testing.start.assert_called_once_with(payload)
         handler.reply.assert_called_once_with(200, {'status': 'running'})
         handler = self.branch_testing_handler('services/status', {})
@@ -622,7 +637,7 @@ class RequestChecks(unittest.TestCase):
                 handler.do_POST()
                 handler.reply.assert_called_once_with(400, {'error': '测试任务仍在运行'})
         handler = self.branch_testing_handler('testing/start', {'path': '/fixture', 'branch': 'task'})
-        handler.server.development.status = lambda: {'task': {'status': 'running'}}
+        handler.server.development.guard_worktree.side_effect = ValueError('目标工作区正在进行开发读取')
         handler.do_POST()
         handler.server.testing.start.assert_not_called()
         self.assertEqual(handler.reply.call_args.args[0], 400)
@@ -849,7 +864,8 @@ class BrowserChecks(unittest.TestCase):
                  patch('server.service_options', return_value={'preset': 'bibase', 'kind': kind}), \
                  patch('server.WorktreeServices') as frontend_services, patch('server.BackendServices') as backend_services, \
                  patch('server.FeishuProject'), patch('server.DevelopmentLauncher'), \
-                 patch('server.HTTPServer') as server_factory, patch('server.os.execve') as replace_process, patch('server.print'):
+                 patch('server.platform.IS_WINDOWS', False), patch('server.HTTPServer') as server_factory, \
+                 patch('server.os.execve') as replace_process, patch('server.print'):
                 repository_factory.return_value.root = '/fixture'
                 server = server_factory.return_value
                 server.server_port = 8123

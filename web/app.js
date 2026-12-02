@@ -50,6 +50,48 @@ function patchFiles(patch) {
   });
 }
 
+function suggestWorktreeCommit(branch, files, selectedPaths) {
+  const identifier = branch.match(/M-[0-9]{10}/)?.[0] || '';
+  const clean = text => text.replace(/M-[0-9]{10}/g, '').replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ').trim();
+  const shorten = (text, limit) => Array.from(text).slice(0, limit).join('').replace(/[.\s]+$/, '');
+  const branchTitle = identifier ? clean(branch.slice(branch.indexOf(identifier) + identifier.length)
+    .replace(/^[-/_\s]+/, '').replace(/[-_/]+/g, ' ')) : '';
+  const selected = new Set(selectedPaths);
+  const paths = [...new Set(files.filter(file => file.staged || selected.has(file.path)).map(file => file.path))];
+  const groups = { code: [], style: [], test: [], docs: [] };
+  for (const path of paths) {
+    if (/(^|\/)(?:docs?|documentation)\/|\.(?:md|mdx|rst|adoc)$/i.test(path)) groups.docs.push(path);
+    else if (/(^|\/)(?:__tests__|tests?|specs?)\/|\.(?:test|spec)\.[^/]+$/i.test(path)) groups.test.push(path);
+    else if (/\.(?:css|less|scss|sass|styl)$/i.test(path)) groups.style.push(path);
+    else groups.code.push(path);
+  }
+  const type = groups.code.length || !paths.length ? 'fix' :
+    groups.style.length ? 'style' : groups.test.length ? 'test' : 'docs';
+  const prefix = type + ': ' + (identifier ? identifier + ' ' : '');
+  if (!paths.length) return prefix + (shorten(branchTitle, 108 - prefix.length) || '请填写提交说明');
+  const subjectContext = shorten(branchTitle, 42);
+  const topic = { style: '样式', test: '测试', docs: '文档' };
+  let description;
+  if (type === 'fix') {
+    const names = groups.code.slice(0, 2).map(path => {
+      const parts = path.split('/');
+      const filename = parts.pop();
+      const dot = filename.lastIndexOf('.');
+      const name = dot > 0 ? filename.slice(0, dot) : filename;
+      return shorten(clean(/^index$/i.test(name) && parts.length ? parts.pop() + '/index' : name), 22);
+    }).filter(Boolean);
+    description = '更新' + (subjectContext ? subjectContext + (names.length ? '的 ' : '') : ' ') +
+      (names.join('、') || (subjectContext ? '' : '分支代码')) + (groups.code.length > 2 ? `等 ${groups.code.length} 个文件` : '');
+  } else {
+    description = (type === 'style' ? '调整' : '更新') + (subjectContext ? subjectContext + '的' : '') + topic[type];
+  }
+  const extra = [['style', '样式文件'], ['test', '测试文件'], ['docs', '文档']]
+    .filter(([kind]) => kind !== type && groups[kind].length)
+    .map(([kind, label]) => `${groups[kind].length} ${kind === 'docs' ? '份' : '个'}${label}`);
+  const title = prefix + (shorten(description.trim(), 108 - prefix.length) || '更新分支改动');
+  return extra.length ? title + '\n\n- 更新 ' + extra.join('、') : title;
+}
+
 const PatchReview = {
   props: ['patch'],
   setup(props) {
@@ -82,7 +124,11 @@ createApp({
     const activeTask = ref(null);
     const scheduleTasks = ref([]), scheduleFocus = ref(null), scheduleLocked = ref(false);
     const schedulePanel = ref(null), batchDialog = ref(null), scheduleDirty = ref(false);
-    const mergePane = ref('overview'), expandedBranch = ref(''), overviewPane = ref(null), branchSort = ref('default');
+    const mergePane = ref('review'), expandedBranch = ref(''), overviewPane = ref(null), branchSort = ref('default');
+    const reviewSearch = ref('');
+    const reviewSelection = ref(''), reviewContent = ref(null);
+    const inspectedStatus = ref(null), inspectionBusy = ref(false), inspectionError = ref(''), inspectionRevision = ref(0);
+    const branchConversationOpening = ref(false);
     let overviewScroll = 0, overviewWindowScroll = 0, overviewModuleScroll = 0, reviewOrigin = '';
     const pageBuild = ref(''), availableBuild = ref('');
     let versionTimer, versionController;
@@ -177,7 +223,14 @@ createApp({
       confirmationDialog.value?.close();
       resolve?.(accepted);
     }
-    const commitPreview = ref(null), commitMessage = ref(''), stageFiles = ref([]);
+    const commitPreview = ref(null), commitMessageDraft = ref(null), stageFiles = ref([]);
+    const commitSuggestion = computed(() => commitPreview.value?.mode === 'select' ?
+      suggestWorktreeCommit(commitPreview.value.branch, commitPreview.value.files, stageFiles.value) : '');
+    const commitMessage = computed({
+      get: () => commitMessageDraft.value ?? commitSuggestion.value,
+      set: value => { commitMessageDraft.value = value; }
+    });
+    function useCommitSuggestion() { commitMessageDraft.value = null; }
     const pushPreview = ref(null);
     const resolutionPreview = ref(null);
     const releasePreview = ref(null), releaseDialog = ref(null);
@@ -245,13 +298,55 @@ createApp({
       state.value.upstream_ok !== false && state.value.operations?.length === 1 &&
       state.value.operations[0] === 'MERGE_HEAD' && !!state.value.conflicts?.length &&
       !resolving.value && !batchRunning.value && !plan.value && !commitPreview.value && !pushPreview.value);
-    const navigationLocked = computed(() => testingRunning.value || serviceBusy.value || busy.value || batchRunning.value || resolving.value || scheduleLocked.value);
+    const branchViewLocked = computed(() => testingRunning.value || serviceBusy.value || busy.value || batchRunning.value || scheduleLocked.value);
+    const navigationLocked = computed(() => branchViewLocked.value || resolving.value);
     const reloadLocked = computed(() => navigationLocked.value || servicesLoading.value || scheduleDirty.value || schedulePanel.value?.draftDirty || !!confirmation.value ||
       !!commitPreview.value || !!pushPreview.value || !!resolutionPreview.value);
     const projectSwitchLocked = computed(() => reloadLocked.value || !!plan.value || projectSettingsDirty.value);
+    const canRestartWorkbench = computed(() => !!overview.value.root && !projectBusy.value && !projectSwitchLocked.value);
     const desktop = globalThis.branchDeskDesktop;
     const desktopWindowActions = typeof desktop?.windowAction === 'function';
-    function desktopWindowAction(action) { if (desktopWindowActions) desktop.windowAction(action); }
+    function desktopWindowAction(action) { desktop?.windowAction?.(action); }
+    const appearanceModes = { system: '跟随系统', light: '浅色', dark: '深色' };
+    const appearance = ref('system');
+    try {
+      const stored = localStorage.getItem('branch-desk-appearance');
+      if (Object.hasOwn(appearanceModes, stored)) appearance.value = stored;
+    } catch { /* Appearance still works for the current page without storage. */ }
+    const systemDark = globalThis.matchMedia?.('(prefers-color-scheme: dark)');
+    const windowDragGap = ref(null);
+    let windowChromeObserver;
+    function syncWindowChrome() {
+      if (!desktop?.syncWindowChrome || !windowDragGap.value) return;
+      const { x, y, width, height } = windowDragGap.value.getBoundingClientRect();
+      desktop.syncWindowChrome(JSON.stringify({ appearance: appearance.value, x, y, width, height })).catch(() => {});
+    }
+    function applyAppearance() {
+      const theme = appearance.value === 'system' ? (systemDark?.matches ? 'dark' : 'light') : appearance.value;
+      document.documentElement?.setAttribute('data-theme', theme);
+      syncWindowChrome();
+    }
+    function setAppearance(value) {
+      if (!Object.hasOwn(appearanceModes, value)) return;
+      appearance.value = value;
+      try { localStorage.setItem('branch-desk-appearance', value); } catch { /* Use the in-memory preference. */ }
+      applyAppearance();
+    }
+    applyAppearance();
+    onMounted(() => {
+      systemDark?.addEventListener('change', applyAppearance);
+      if (desktop?.syncWindowChrome && windowDragGap.value) {
+        windowChromeObserver = new ResizeObserver(syncWindowChrome);
+        windowChromeObserver.observe(windowDragGap.value);
+        windowChromeObserver.observe(windowDragGap.value.parentElement);
+        globalThis.addEventListener('branch-desk:chrome-ready', syncWindowChrome);
+      }
+    });
+    onUnmounted(() => {
+      systemDark?.removeEventListener('change', applyAppearance);
+      windowChromeObserver?.disconnect();
+      globalThis.removeEventListener?.('branch-desk:chrome-ready', syncWindowChrome);
+    });
     function desktopCanLeave() {
       return !reloadLocked.value && !plan.value && !document.querySelector?.('dialog[open]');
     }
@@ -418,7 +513,8 @@ createApp({
       throw new Error('等待工作台重启超时，请重新连接工作台核对后台状态。');
     }
     async function restartWorkbench() {
-      if (projectSwitchLocked.value || !overview.value.root || document.querySelector('dialog[open]')) return;
+      const dialog = projectDialog.value;
+      if (!dialog?.open || !canRestartWorkbench.value || document.querySelector('dialog[open]:not(.project-dialog)')) return;
       const root = overview.value.root;
       let previous = null;
       await run('读取当前工作台实例', async () => {
@@ -428,10 +524,12 @@ createApp({
           throw new Error('工作台实例信息不完整，请重新连接后重试。');
         }
       });
-      if (!previous || projectSwitchLocked.value || root !== overview.value.root) return;
+      if (!previous || !dialog.open || !canRestartWorkbench.value || root !== overview.value.root) return;
       if (!await confirmAction({ title: '重启当前工作台？', confirmLabel: '确认重启',
         message: `${root}\n\n将重新加载当前项目的 Branch Desk 后台和页面。前后端开发服务继续运行。` })) return;
-      if (projectSwitchLocked.value || root !== overview.value.root) return;
+      if (!dialog.open || !canRestartWorkbench.value || root !== overview.value.root) return;
+      dialog.close();
+      projectForm.value = null;
       await run('重启当前工作台', async () => {
         saveWorkspace();
         let result;
@@ -456,12 +554,6 @@ createApp({
     const primaryMergeAction = computed(() => plan.value || commitPreview.value || pushPreview.value || resolutionPreview.value || operationLock.value ? '' :
       !commitReason.value ? 'commit' : canPush.value && lastCommit.value === state.value?.head ? 'push' :
         !mergeReason.value ? 'merge' : !pushReason.value ? 'push' : '');
-    watch(() => resolutionPreview.value ? 'resolution' : commitPreview.value ? 'commit-' + commitPreview.value.mode :
-      pushPreview.value ? 'push' : plan.value ? 'merge' : '', async value => {
-      if (!value) return;
-      await nextTick();
-      document.getElementById(value.startsWith('commit-') ? 'commit-review-panel' : value + '-review-panel')?.scrollIntoView?.({ block: 'start' });
-    });
     let pollTimer;
     const tabs = [{ id: 'patch', name: '代码差异' }, { id: 'stat', name: '文件概览' }, { id: 'commits', name: '提交记录' }];
     const treeKey = tree => tree.ref || tree.path;
@@ -477,14 +569,21 @@ createApp({
       { value: 'recent', label: '最近使用' }, { value: 'running', label: '运行中' },
       { value: 'worktree', label: '已有工作区' }, { value: 'remote', label: '仅远端' }
     ];
+    function matchesBranchFilter(tree) {
+      switch (treeFilter.value) {
+        case 'recent': return preferences.value.recent.includes(treeKey(tree));
+        case 'pinned': return isPinned(tree);
+        case 'running': return !!tree.path && !tree.missing && serviceFor(tree).status === 'running';
+        case 'worktree': return !!tree.path;
+        case 'remote': return !!tree.remote;
+        default: return true;
+      }
+    }
+    const recentOrder = (a, b) => preferences.value.recent.indexOf(treeKey(a)) - preferences.value.recent.indexOf(treeKey(b));
     const filteredTrees = computed(() => {
       const trees = (overview.value.branches || overview.value.worktrees).filter(w =>
-        `${w.name || w.branch} ${w.path}`.toLowerCase().includes(search.value.toLowerCase()) &&
-        (treeFilter.value === 'all' || treeFilter.value === 'recent' && preferences.value.recent.includes(treeKey(w)) ||
-          treeFilter.value === 'pinned' && isPinned(w) ||
-          treeFilter.value === 'running' && !!w.path && !w.missing && serviceFor(w).status === 'running' ||
-          treeFilter.value === 'worktree' && !!w.path || treeFilter.value === 'remote' && !!w.remote));
-      return treeFilter.value === 'recent' ? [...trees].sort((a, b) => preferences.value.recent.indexOf(treeKey(a)) - preferences.value.recent.indexOf(treeKey(b))) : trees;
+        `${w.name || w.branch} ${w.path}`.toLowerCase().includes(search.value.toLowerCase()) && matchesBranchFilter(w));
+      return treeFilter.value === 'recent' ? trees.sort(recentOrder) : trees;
     });
     const branchGroups = computed(() => treeFilter.value === 'recent' ? [{ label: '最近使用', trees: filteredTrees.value }] : [
       { label: '常用目标', trees: filteredTrees.value.filter(isPinned) },
@@ -492,6 +591,73 @@ createApp({
     ]);
     const branchNumber = tree => (tree.branch || '').match(/^M-\d+(?=-|$)/)?.[0] || '';
     const branchName = tree => branchNumber(tree) ? tree.branch.slice(branchNumber(tree).length).replace(/^-\s*/, '') || tree.branch : tree.name || tree.branch || '分离 HEAD';
+    const branchNameOrder = (a, b) => branchName(a).localeCompare(branchName(b), 'zh-CN', { numeric: true });
+    const reviewTargets = computed(() => {
+      const query = reviewSearch.value.trim().toLowerCase();
+      const trees = (overview.value.branches || overview.value.worktrees).filter(tree =>
+        matchesBranchFilter(tree) && `${tree.name || ''} ${tree.branch || ''} ${tree.path || ''}`.toLowerCase().includes(query));
+      if (branchSort.value === 'name') trees.sort(branchNameOrder);
+      if (treeFilter.value === 'recent') return branchSort.value === 'name' ? trees : trees.sort(recentOrder);
+      return trees.sort((a, b) => Number(isPinned(b)) - Number(isPinned(a)));
+    });
+    const isReviewTarget = tree => !!tree?.path && tree.path === state.value?.path && tree.branch === state.value?.branch;
+    const reviewedBranch = computed(() => {
+      const trees = overview.value.branches || overview.value.worktrees;
+      return trees.find(tree => treeKey(tree) === reviewSelection.value) || trees.find(isReviewTarget) || state.value;
+    });
+    const showReviewEmpty = computed(() =>
+      view.value === 'merge' && mergePane.value === 'review' && !!overview.value.root && !reviewedBranch.value);
+    function focusReviewSearch() {
+      document.getElementById('review-target-search')?.focus();
+    }
+    const showingReviewTarget = computed(() => isReviewTarget(reviewedBranch.value));
+    const reviewedStatus = computed(() => showingReviewTarget.value ? state.value : inspectedStatus.value);
+    const reviewedWorkspace = computed(() => reviewedStatus.value ? workspaceStatusFor(reviewedStatus.value) : branchWorkspace(reviewedBranch.value));
+    watch(() => view.value === 'merge' && mergePane.value === 'review' && showingReviewTarget.value ?
+      (resolutionPreview.value ? 'resolution' : commitPreview.value ? 'commit-' + commitPreview.value.mode :
+        pushPreview.value ? 'push' : plan.value ? 'merge' : '') : '',
+    async panel => {
+      if (!panel) return;
+      await nextTick();
+      document.getElementById((panel.startsWith('commit-') ? 'commit' : panel) + '-review-panel')?.scrollIntoView?.({ block: 'start' });
+    });
+    const reviewPreviewOpen = computed(() => !!(plan.value || commitPreview.value || pushPreview.value || resolutionPreview.value));
+    const reviewCleanupLocked = computed(() => navigationLocked.value || !!confirmation.value || reviewPreviewOpen.value);
+    function chooseReviewBranch(tree) {
+      if (!tree || branchViewLocked.value || confirmation.value) return;
+      if (isReviewTarget(tree)) return returnToReviewTarget();
+      if (tree.path && tree.branch && !tree.missing &&
+          !resolving.value && !reviewPreviewOpen.value && !state.value?.operations?.length) {
+        return enterReview(tree);
+      }
+      closeSource();
+      reviewSelection.value = treeKey(tree);
+      if (reviewContent.value) reviewContent.value.scrollTop = 0;
+    }
+    async function returnToReviewTarget() {
+      reviewSelection.value = '';
+      await nextTick();
+      document.getElementById('merge-direction-heading')?.focus({ preventScroll: true });
+    }
+    watch([() => reviewedBranch.value?.path, () => reviewedBranch.value?.branch, () => reviewedBranch.value?.missing,
+      () => overview.value.root, () => view.value === 'merge' && mergePane.value === 'review', showingReviewTarget, inspectionRevision],
+    async ([directory, branch, missing, root, visible, target], _, onCleanup) => {
+      inspectedStatus.value = null; inspectionError.value = ''; inspectionBusy.value = false;
+      if (!directory || missing || !root || !visible || target) return;
+      const controller = new AbortController();
+      onCleanup(() => controller.abort());
+      inspectionBusy.value = true;
+      try {
+        const latest = await api('status', { path: directory }, controller.signal);
+        if (controller.signal.aborted) return;
+        if (latest.path !== directory || latest.branch !== branch) throw new Error('工作区上的分支已变化，请刷新后重新选择。');
+        inspectedStatus.value = latest;
+      } catch (error) {
+        if (!controller.signal.aborted) inspectionError.value = error.message;
+      } finally {
+        if (!controller.signal.aborted) inspectionBusy.value = false;
+      }
+    });
     function branchSyncTag(tree) {
       const sync = tree.sync;
       if (!sync || tree.remote || !tree.branch || sync.status === 'synced') return null;
@@ -512,9 +678,9 @@ createApp({
       return null;
     }
     const orderedBranchGroups = computed(() => branchGroups.value.map(group => ({ ...group,
-      trees: branchSort.value === 'name' ? [...group.trees].sort((a, b) => branchName(a).localeCompare(branchName(b), 'zh-CN', { numeric: true })) : group.trees
+      trees: branchSort.value === 'name' ? [...group.trees].sort(branchNameOrder) : group.trees
     })));
-    const branchWorkspace = tree => tree.missing ? { label: '目录不存在', tone: 'warning' } :
+    const branchWorkspace = tree => !tree ? { label: '未选择', tone: 'muted' } : tree.missing ? { label: '目录不存在', tone: 'warning' } :
       !tree.path ? { label: tree.remote ? '仅远端 · 未创建' : '未创建工作区', tone: 'muted' } :
         state.value?.path === tree.path && state.value?.branch === tree.branch ? workspaceStatus.value :
           { label: '已有 · 未检查', tone: 'muted' };
@@ -527,12 +693,13 @@ createApp({
       await nextTick();
       if (key) document.getElementById('branch-' + encodeURIComponent(key) + '-toggle')?.focus({ preventScroll: true });
     }
-    async function showReview() {
+    async function showReview(preserveSelection = false) {
       if (mergePane.value === 'overview') {
         overviewScroll = overviewPane.value?.scrollTop || 0;
         overviewWindowScroll = globalThis.scrollY || 0;
         overviewModuleScroll = overviewPane.value?.closest?.('.module-pages')?.scrollTop || 0;
       }
+      if (!preserveSelection) reviewSelection.value = '';
       mergePane.value = 'review';
       await nextTick();
       if (!navigationStopped && view.value === 'merge' && mergePane.value === 'review') {
@@ -543,7 +710,7 @@ createApp({
       }
     }
     async function returnToOverview() {
-      if (navigationLocked.value || confirmation.value) return;
+      if (branchViewLocked.value || confirmation.value) return;
       closeSource(); mergePane.value = 'overview';
       await nextTick();
       if (overviewPane.value) overviewPane.value.scrollTop = overviewScroll;
@@ -551,6 +718,10 @@ createApp({
       const module = overviewPane.value?.closest?.('.module-pages');
       if (module) module.scrollTop = overviewModuleScroll;
       (document.getElementById(reviewOrigin) || overviewPane.value)?.focus({ preventScroll: true });
+    }
+    function toggleMergePane() {
+      if (branchViewLocked.value || confirmation.value) return;
+      return mergePane.value === 'review' ? returnToOverview() : showReview(true);
     }
     async function enterReview(tree) {
       if (!tree || navigationLocked.value || confirmation.value || tree.missing || !tree.branch) return;
@@ -748,19 +919,27 @@ createApp({
       try { await copyText(address); showMessage('服务地址已复制，可粘贴到浏览器打开。'); }
       catch { serviceIssue.value = '复制失败，可手动复制服务地址：' + address; showMessage(serviceIssue.value, 'error'); }
     }
-    const workspaceStatus = computed(() => !state.value ? { label: '状态未读取', tone: 'warning' } : resolving.value ? { label: 'Codex 处理中', tone: 'warning' } : state.value?.conflicts?.length ?
-      { label: '有未解决冲突', tone: 'warning' } : state.value?.operations?.includes('MERGE_HEAD') ? { label: '合并待提交', tone: 'warning' } :
-        state.value?.operations?.length ? { label: 'Git 操作进行中', tone: 'warning' } : state.value?.status ?
-          { label: '有未提交改动', tone: 'warning' } : { label: '工作区干净', tone: 'success' });
+    function workspaceStatusFor(snapshot) {
+      if (!snapshot) return { label: '状态未读取', tone: 'warning' };
+      if (snapshot.resolution?.status === 'running') return { label: 'Codex 处理中', tone: 'warning' };
+      if (snapshot.conflicts?.length) return { label: '有未解决冲突', tone: 'warning' };
+      if (snapshot.operations?.includes('MERGE_HEAD')) return { label: '合并待提交', tone: 'warning' };
+      if (snapshot.operations?.length) return { label: 'Git 操作进行中', tone: 'warning' };
+      if (snapshot.status) return { label: '有未提交改动', tone: 'warning' };
+      return { label: '工作区干净', tone: 'success' };
+    }
+    const workspaceStatus = computed(() => workspaceStatusFor(state.value));
     const pushedHere = computed(() => !!lastPush.value && lastPush.value.path === path.value && lastPush.value.head === state.value?.head && !state.value?.status && !state.value?.operations?.length);
-    const nextStep = computed(() => batchRunning.value ? '批量任务正在执行，可打开批量结果查看进度。' : resolving.value ? (resolution.value?.kind==='repair' ? '等待 Codex 修复结束，再从批量结果检查差异并继续。' : '等待 Codex 处理冲突，再检查暂存内容。') :
-      resolutionPreview.value ? '审查冲突修复差异，确认后只暂存冲突文件，再检查并提交。' :
-      state.value?.conflicts?.length ? '修复冲突后，点击“检查修复结果”审查并确认暂存。' : commitPreview.value?.mode === 'select' ? '选择需要暂存的文件，再审查本地提交。' : commitPreview.value ? '检查暂存内容与提交说明，再确认本地提交。' : canCommit.value ? '合并已完成，下一步检查暂存内容并提交。' :
-        canCommitCurrent.value ? '当前分支有未提交改动，可通过“提交”选择文件并检查提交。' : state.value?.blocked ? state.value.blocked : pushPreview.value ? '核对同名远端与待推送提交，再确认推送。' :
-          plan.value ? '来源已包含在目标中，可选择其他来源。' :
-            pushedHere.value ? '本次推送已回读核验，可选择下一个来源分支。' : lastCommit.value === state.value?.head ? '已创建本地提交，推送仍需单独预览确认。' :
-              state.value ? '选择来源分支后点击“合并”，完成后确认本地提交。' : '从分支总览选择接收代码的目标分支。');
+    const operationProgress = computed(() => busy.value ? busyLabel.value :
+      batchRunning.value ? '批量任务执行中' : resolving.value ?
+        `${state.value.branch} · Codex ${resolution.value.kind === 'update' ? '检查分叉更新' : '处理冲突'}` :
+        (view.value === 'schedule' ? schedulePanel.value?.operationProgress : '') || '');
+    const progressInReview = computed(() => view.value === 'merge' && mergePane.value === 'review' && showingReviewTarget.value);
     const sourceName = computed(() => overview.value.refs.find(r => r.ref === source.value)?.name || '');
+    const reviewSourceTree = computed(() => source.value.startsWith('refs/heads/')
+      ? overview.value.worktrees.find(tree => !tree.missing && tree.branch === source.value.slice('refs/heads/'.length))
+      : null);
+    const reviewService = computed(() => serviceFor(reviewedBranch.value));
     const sourceGroups = computed(() => ['refs/heads/', 'refs/remotes/'].map((prefix, i) => ({
       label: i ? '远端引用（本地缓存）' : '本地分支',
       refs: overview.value.refs.filter(r => r.ref.startsWith(prefix) &&
@@ -863,7 +1042,8 @@ createApp({
         lastCommit.value = null; lastPush.value = null;
         path.value = valid ? latest.path : ''; state.value = valid ? latest : null;
         view.value = saved.view === 'schedule' && !feishuEnabled.value ? 'merge' : saved.view; treeFilter.value = saved.filter; search.value = saved.search;
-        mergePane.value = valid && saved.mergePane !== 'overview' ? 'review' : 'overview';
+        mergePane.value = 'review';
+        reviewSelection.value = '';
         branchSort.value = saved.sort === 'name' ? 'name' : 'default';
         source.value = overview.value.refs.some(r => r.ref === saved.source && r.ref !== 'refs/heads/' + latest?.branch) ? saved.source : '';
         resume.value = null; saveWorkspace();
@@ -1108,11 +1288,11 @@ createApp({
         closeSource(); plan.value = null; result.value = null; commitPreview.value = null; pushPreview.value = null; resolutionPreview.value = null;
         lastCommit.value = null; lastPush.value = null; source.value = ''; resume.value = null; activeTask.value = null;
         overview.value = latest; path.value = current?.path || ''; state.value = current;
-        treeFilter.value = 'all'; search.value = tree.branch; view.value = 'merge';
-        if (current) await showReview();
-        else { mergePane.value = 'overview'; expandedBranch.value = treeKey(tree); }
+        treeFilter.value = 'all'; search.value = tree.branch; reviewSearch.value = ''; view.value = 'merge';
+        await showReview();
+        if (!current) reviewSelection.value = treeKey(tree);
         saveWorkspace();
-        showMessage(current ? '已重新读取分支状态，请检查后继续操作。' : '已定位分支，请点击“进入合并”并确认准备工作区。');
+        showMessage(current ? '已重新读取分支状态，请检查后继续操作。' : '已定位分支。设为接收分支时将确认创建工作区。');
       });
     }
     async function chooseQuick(item) {
@@ -1163,7 +1343,8 @@ createApp({
       const menu = event.currentTarget, trigger = document.getElementById(menu.id + '-trigger');
       const rect = trigger.getBoundingClientRect(), gap = 6, edge = 12;
       const below = Math.max(0, innerHeight - rect.bottom - gap - edge), above = Math.max(0, rect.top - gap - edge);
-      const upward = below < 260 && above > below, width = Math.min(220, innerWidth - edge * 2);
+      const upward = below < 260 && above > below;
+      const width = Math.min(menu.id === 'workspace-batch-menu' ? 148 : 220, innerWidth - edge * 2);
       menu.style.width = width + 'px';
       menu.style.left = Math.max(edge, Math.min(rect.right - width, innerWidth - width - edge)) + 'px';
       menu.style.top = upward ? 'auto' : rect.bottom + gap + 'px';
@@ -1576,12 +1757,21 @@ createApp({
         showMessage('远端引用和列表已刷新。');
       });
     }
-    function openBranchConversation(tree) {
-      if (!tree?.path || tree.missing || !tree.branch || navigationLocked.value) return;
-      return run('打开 Codex 新对话', async () => {
+    const canOpenBranchConversation = tree => !!tree?.path && !tree.missing && !!tree.branch &&
+      !branchViewLocked.value && !confirmation.value && !branchConversationOpening.value &&
+      (!resolving.value || tree.path !== state.value.path);
+    async function openBranchConversation(tree) {
+      if (!canOpenBranchConversation(tree)) return;
+      const launch = async () => {
         await api('codex/new', { path: tree.path, branch: tree.branch });
         showMessage(`已在 Codex 打开「${tree.branch}」的新对话，提示已预填。`);
-      });
+      };
+      if (!resolving.value) return run('打开 Codex 新对话', launch);
+      // Keep the conflict poll and its automatic commit preview independent of this launch.
+      branchConversationOpening.value = true;
+      try { await launch(); }
+      catch (error) { showError(error.message); }
+      finally { branchConversationOpening.value = false; }
     }
     function branchTestFor(tree) {
       if (!tree?.path || !tree.branch) return null;
@@ -1645,6 +1835,7 @@ createApp({
         } else if (path.value === target.path) {
           state.value = value.state; result.value = null; lastCommit.value = null; lastPush.value = null;
         }
+        if (reviewedBranch.value?.path === target.path) inspectionRevision.value++;
         try { await loadOverview(); }
         catch (e) { throw new Error(`${value.status === 'codex' ? '分叉更新已进入合并处理' : '分支更新已完成'}，列表刷新失败：${e.message}。请刷新列表核对状态。`); }
         if (value.status === 'codex') {
@@ -1694,7 +1885,7 @@ createApp({
       const root = overview.value.root;
       function guard(expectedView) {
         if (navigationStopped || view.value !== expectedView || overview.value.root !== root ||
-            serviceBusy.value || busy.value || batchRunning.value || resolving.value || schedulePanel.value?.editor || schedulePanel.value?.developing ||
+            serviceBusy.value || busy.value || batchRunning.value || resolving.value || schedulePanel.value?.editor ||
             plan.value || commitPreview.value || pushPreview.value || resolutionPreview.value ||
             confirmation.value || document.querySelector?.('dialog[open]')) {
           throw new Error('请先完成或取消当前编辑、预览或执行任务，再选择上线需求。');
@@ -1750,13 +1941,13 @@ createApp({
         closeSource(); plan.value = null; result.value = null; commitPreview.value = null; pushPreview.value = null; resolutionPreview.value = null;
         lastCommit.value = null; lastPush.value = null; source.value = ''; resume.value = null;
         overview.value = latest; path.value = current?.path || ''; state.value = current;
-        treeFilter.value = 'all'; search.value = branch.branch; view.value = 'merge';
-        if (current) await showReview();
-        else { mergePane.value = 'overview'; expandedBranch.value = treeKey(branch); }
+        treeFilter.value = 'all'; search.value = branch.branch; reviewSearch.value = ''; view.value = 'merge';
+        await showReview();
+        if (!current) reviewSelection.value = treeKey(branch);
         activeTask.value = { ...task, branch: branch.branch, url: link.status === 'running' ? '' : link.thread_url };
         saveWorkspace();
         showMessage(current ? '已读取关联分支状态，选择来源后可合并。' :
-          '已定位关联分支。当前没有可用工作区，请点击“进入合并”并确认准备工作区。');
+          '已定位关联分支。设为接收分支时将确认创建工作区。');
       });
     }
     function refreshStatus() {
@@ -1823,6 +2014,7 @@ createApp({
         throw e;
       }
       fetchedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      if (busy.value) busyLabel.value = '刷新分支状态';
       try { await loadOverview(); }
       catch (e) {
         if (prepared.status === 'codex') {
@@ -1854,6 +2046,7 @@ createApp({
     async function prepareAndMerge(selection) {
       const { source: selected, path: target, branch } = selection;
       plan.value = null; result.value = null;
+      busyLabel.value = '获取远端并更新分支';
       const prepared = await prepareMerge([selected], ['refs/heads/' + branch]);
       if (prepared.status === 'codex') {
         await reviewUpdate(prepared, [selected]);
@@ -1862,6 +2055,7 @@ createApp({
         if (resolution.value?.status === 'succeeded' && canCommit.value) await loadCommitPreview('merge', true);
         return;
       }
+      busyLabel.value = '检查合并差异';
       const value = await api('preview', { path: target, ref: selected, preparation: prepared.preparation });
       state.value = value.state;
       if (state.value.blocked) throw new Error(state.value.blocked);
@@ -1880,6 +2074,7 @@ createApp({
       if (result.value.kind === 'pending' && canCommit.value) await loadCommitPreview('merge', true);
     }
     function cancelCommitPreview() {
+      if (serviceBusy.value || busy.value || batchRunning.value) return;
       commitPreview.value = null;
       if (result.value) {
         result.value.singleMerge = false;
@@ -1887,7 +2082,7 @@ createApp({
       }
     }
     async function loadCommitPreview(mode, reset) {
-      busyLabel.value = '预览暂存提交';
+      busyLabel.value = '读取暂存差异';
       const data = { path: path.value };
       if (mode === 'worktree') data.mode = mode;
       if (!reset) data.message = commitMessage.value;
@@ -1900,15 +2095,7 @@ createApp({
         const value = await api('changes', { path: path.value });
         state.value = value.state;
         stageFiles.value = [];
-        const identifier = value.branch.match(/M-[0-9]{10}/)?.[0];
-        if (!refresh) {
-          const prefix = 'fix: ' + (identifier ? identifier + ' ' : '');
-          const suggestion = identifier ? value.branch.slice(value.branch.indexOf(identifier) + identifier.length)
-            .replace(/^[-/_\s]+/, '').replace(/[-_/]+/g, ' ').replace(/M-[0-9]{10}/g, '').replace(/\.+$/, '').trim() : '';
-          const description = Array.from(suggestion || '请填写提交说明').slice(0, 108 - Array.from(prefix).length)
-            .join('').replace(/\.+$/, '').trimEnd() || '请填写提交说明';
-          commitMessage.value = value.message || prefix + description;
-        }
+        if (!refresh) commitMessageDraft.value = value.message || null;
         commitPreview.value = { ...value, mode: 'select' };
       });
     }
@@ -1936,21 +2123,26 @@ createApp({
       if (!canConfirmCommit.value || !commitPreview.value || commitPreview.value.mode === 'select' || busy.value ||
           commitMessage.value.trim() !== commitPreview.value.message) return;
       return run(commitPreview.value.mode === 'worktree' ? '提交当前分支（执行项目 hooks）' : '提交本次合并（执行项目 hooks）', async () => {
-        const id = commitPreview.value.plan; commitPreview.value = null; pushPreview.value = null;
+        const id = commitPreview.value.plan;
         const resume = result.value?.resumeMerge;
+        let value;
         try {
-          const value = await api('commit', { plan: id });
-          state.value = value.state; plan.value = null; result.value = null;
-          lastCommit.value = value.sha;
-          showMessage(`已提交到本地 ${value.state.branch}：${value.sha.slice(0,10)}。未推送。`);
-          overview.value = await api('overview');
+          value = await api('commit', { plan: id });
         } catch (e) {
+          busyLabel.value = '核对工作区状态';
           try { state.value = await api('status', { path: path.value }); } catch { /* Preserve the original commit error. */ }
           throw e;
+        } finally {
+          commitPreview.value = null; pushPreview.value = null;
         }
+        state.value = value.state; plan.value = null; result.value = null;
+        lastCommit.value = value.sha;
+        showMessage(`已提交到本地 ${value.state.branch}：${value.sha.slice(0,10)}。未推送。`);
+        busyLabel.value = '本地提交完成，刷新分支状态';
+        try { overview.value = await api('overview'); }
+        catch (e) { throw new Error('本地提交已完成，刷新分支列表失败：' + e.message); }
         if (resume && !navigationStopped && resume.path === path.value && resume.path === state.value.path &&
             resume.branch === state.value.branch && resume.source === source.value && !state.value.blocked) {
-          busyLabel.value = '更新分支并合并';
           await prepareAndMerge(resume);
         }
       });
@@ -2000,7 +2192,7 @@ createApp({
       quickOverview.value = null; quickLinks.value = {}; quickJobs.value = {}; scheduleTasks.value = [];
       attentionItems.value = []; attentionChecked.value = ''; attentionError.value = ''; attentionStale.value = true;
       resetUnlinkPreview(); unlinkRows.value = []; unlinkSelected.value = []; unlinkDialog.value?.close();
-      mergePane.value = 'overview'; expandedBranch.value = ''; overviewScroll = 0; overviewWindowScroll = 0; overviewModuleScroll = 0; reviewOrigin = '';
+      mergePane.value = 'review'; expandedBranch.value = ''; reviewSearch.value = ''; reviewSelection.value = ''; overviewScroll = 0; overviewWindowScroll = 0; overviewModuleScroll = 0; reviewOrigin = '';
     });
     watch(() => projectSettings.value.feishu?.space_id, () => {
       ++quickVersion; ++attentionVersion; quickLinks.value = {}; quickJobs.value = {}; scheduleTasks.value = [];
@@ -2044,15 +2236,18 @@ createApp({
       servicesLoading, servicesWarning, serviceBusy, serviceDialog, serviceTarget, serviceBackendUrl, serviceIssue, serviceSubmitting, servicePendingLabel, currentService,
       branchTestFor, canTestBranch, testBranch, testingRunning, validSession,
       serviceFor, serviceLabel, serviceBackendLabel, serviceAddressKnown, servicePortUrl, serviceLanUrls, canStartService, canStopService, refreshServices, openService, startService, stopService, copyServiceLog, copyServiceAddress,
-      selectableStageFiles, selectedStageCount, allStageFilesSelected, toggleAllStageFiles,
+      selectableStageFiles, selectedStageCount, allStageFilesSelected, toggleAllStageFiles, commitSuggestion, useCommitSuggestion,
       schedulePanel, batchDialog, mergeRelease, scheduleDirty, switchView, pageBuild, availableBuild, reloadLocked, checkVersion, reloadWorkbench,
       projects, currentProjectId, defaultProjectId, projectSettings, projectDialog, projectForm, projectError, projectBusy, feishuEnabled, feishuWarning, projectRules,
       serviceOptions, isBackendService, sharedBackendActive, pendingProject, chooseProjectDirectory,
       projectMetadata, projectPath, projectName, projectDisplayName, projectConnectStatus, projectMetadataBusy, projectMetadataWarning,
-      desktopWindowActions, desktopWindowAction, projectSettingsDirty, projectConfigDirty, projectSwitchLocked, desktopDirectoryPicker, loadProjects, openProjectDialog, closeProjectDialog, loadProjectMetadata, addProject, saveProjectSettings,
+      projectSettingsDirty, projectConfigDirty, projectSwitchLocked, canRestartWorkbench, desktopWindowActions, desktopWindowAction, desktopDirectoryPicker, loadProjects, openProjectDialog, closeProjectDialog, loadProjectMetadata, addProject, saveProjectSettings,
       setDefaultProject, removeProject, connectProject,
       mergePane, expandedBranch, overviewPane, branchSort, branchFilters, orderedBranchGroups, branchDetailsId, branchWorkspace,
-      toggleBranchDetails, closeBranchDetails, enterReview, returnToOverview, positionToolbarMenu,
+      reviewSearch, reviewTargets, reviewSourceTree, reviewService, appearanceModes, appearance, setAppearance, windowDragGap,
+      reviewContent, reviewedBranch, showReviewEmpty, focusReviewSearch, showingReviewTarget, reviewedStatus, reviewedWorkspace, returnToReviewTarget,
+      reviewCleanupLocked, reviewPreviewOpen, chooseReviewBranch, isReviewTarget, inspectionBusy, inspectionError, inspectionRevision,
+      toggleBranchDetails, closeBranchDetails, enterReview, returnToOverview, toggleMergePane, branchViewLocked, positionToolbarMenu,
       historySearch, historyType, historyOnlyIssues, filteredHistoryItems, resetHistoryFilters,
       busySeconds, lastAction, mergeReason, commitReason, pushReason, primaryMergeAction,
       bulkCleanupDialog, bulkCleanupMode, bulkCleanupRows, bulkCleanupSelected, bulkCleanupSearch, bulkCleanupPreview, bulkCleanupResults, bulkCleanupIssue, bulkCleanupDiscardIgnored, bulkCleanupBase,
@@ -2063,7 +2258,7 @@ createApp({
       unlinkDialog, unlinkRows, unlinkSelected, unlinkSearch, unlinkVisible, unlinkPreview, unlinkResults, unlinkIssue, unlinkStatus,
       openUnlink, closeUnlink, selectVisibleUnlinks, previewUnlink, executeUnlink, resetUnlinkPreview,
       filteredTrees, branchGroups, treeFilter, preferences, preferencesSaving, preferencesLoaded, isPinned, treeKey, branchName, branchNumber, branchSyncTag, pinBranch, copyPath,
-      workspaceStatus, nextStep, fetchedAt, pushedHere, sourceName, sourceGroups, openSource, closeSource, filterSource, chooseSource, clearSource, sourceKeydown,
-      resultTitle, resultDescription, refresh, batchFinished, prepareMerge, reviewUpdate, fetchRemote, restartWorkbench, openBranchConversation, canUpdateBranch, updateBranch, selectTree, selectTarget, refreshStatus, merge, cancelCommitPreview, previewCommit, commitMerge, previewPush, pushBranch };
+      workspaceStatus, operationProgress, progressInReview, fetchedAt, pushedHere, sourceName, sourceGroups, openSource, closeSource, filterSource, chooseSource, clearSource, sourceKeydown,
+      resultTitle, resultDescription, refresh, batchFinished, prepareMerge, reviewUpdate, fetchRemote, restartWorkbench, canOpenBranchConversation, openBranchConversation, canUpdateBranch, updateBranch, selectTree, selectTarget, refreshStatus, merge, cancelCommitPreview, previewCommit, commitMerge, previewPush, pushBranch };
   }
 }).mount('#app');

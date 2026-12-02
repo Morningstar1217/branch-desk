@@ -83,27 +83,27 @@ function fixture() {
 let checks = 0;
 async function check(name, run) { const f = fixture(); try { await run(f); checks++; console.log('ok - ' + name); } finally { f.close(); } }
 (async () => {
-  await check('rendered branch action invokes testing and shows its pending state', async f => {
+  await check('rendered branch actions omit testing and retain service controls', async f => {
     await f.ready();
     const html = read('index.html'), start = html.indexOf('<td class="branch-actions-cell"');
     const cell = html.slice(start, html.indexOf('</td>', start) + 5);
     const render = f.vue.compile(`<table><tbody><tr>${cell}</tr></tbody></table>`, { decodeEntities: value => value });
-    const bindings = f.vue.proxyRefs({ ...f.ui, w: f.trees[1] });
-    function findButton(node) {
-      if (node?.type === 'button' && node.props?.['aria-label'] === '测试 M-task') return node;
+    const tree = f.trees[1];
+    const bindings = f.vue.proxyRefs({ ...f.ui, w: tree });
+    function buttonLabels(node, labels = []) {
+      if (node?.type === 'button') labels.push(node.children);
       for (const child of Array.isArray(node?.children) ? node.children : []) {
-        const found = findButton(child); if (found) return found;
+        buttonLabels(child, labels);
       }
-      return null;
+      return labels;
     }
-    let button = findButton(render(bindings, []));
-    assert(button); assert.equal(button.children, '测试'); assert.equal(button.props.disabled, false);
-    await button.props.onClick();
-    button = findButton(render(bindings, []));
-    assert.equal(button.children, '测试中…'); assert.equal(button.props.disabled, true);
-    assert.equal(f.calls.filter(call => call.route === 'testing/start').length, 1);
+    assert.deepEqual(buttonLabels(render(bindings, [])), ['更新', '对话', '启动', '进入合并']);
+    f.state.items[tree.path] = { status: 'running', ports: [8081] };
+    f.state.testing[tree.path] = { ...tree, status: 'running' };
+    await f.ui.refreshServices();
+    assert.deepEqual(buttonLabels(render(bindings, [])), ['更新', '对话', '停止', '进入合并']);
   });
-  await check('test button dispatches the exact branch once and locks service mutations', async f => {
+  await check('testing dispatches the exact branch once and locks service mutations', async f => {
     await f.ready();
     const tree = f.trees[1];
     const pending = deferred(); f.state.testingHold = pending.promise;

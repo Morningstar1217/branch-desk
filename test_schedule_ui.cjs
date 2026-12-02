@@ -97,6 +97,7 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     const row = f.ui.rows.value[0];
     const pending = f.ui.completeNode(row);
     assert.equal(f.ui.busy.value, true);
+    assert.equal(f.ui.operationProgress.value, '完成开发节点');
     await f.ui.completeNode(row);
     await pending;
     assert.deepEqual(f.calls.filter(call => call.route === 'schedule/complete-node'), [{
@@ -105,6 +106,7 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     assert.deepEqual(f.messages, [{ message: '已完成「前端开发」节点', type: 'success' }]);
     assert.equal(row.passed, true);
     assert.equal(f.ui.busy.value, false);
+    assert.equal(f.ui.operationProgress.value, '');
   }));
 
   await check('one-click completion failures show a popup without an inline error or a completed row', () => withFixture(async f => {
@@ -121,6 +123,30 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     assert.doesNotMatch(f.component.template, /\{\{\s*error\s*\}\}/);
     assert.equal(row.passed, false);
     assert.equal(f.ui.busy.value, false);
+    assert.equal(f.ui.operationProgress.value, '');
+  }));
+
+  await check('saving keeps the reviewed values visible during the request and requires a new preview after failure', () => withFixture(async f => {
+    let rejectSave;
+    const response = new Promise((_, reject) => { rejectSave = reject; });
+    const saveRequests = [];
+    f.props.api = (route, payload) => {
+      assert.equal(route, 'schedule/save');
+      saveRequests.push(plain(payload));
+      return response;
+    };
+    const plan = { plan: 'fixture', changes: [{ field: 'points', before: 1, after: 2 }] };
+    f.ui.plan.value = plan;
+    const pending = f.ui.save();
+    assert.equal(f.ui.operationProgress.value, '保存排期并核验');
+    assert.deepEqual(plain(f.ui.plan.value), plan);
+    await f.ui.save();
+    assert.deepEqual(saveRequests, [{ plan: 'fixture' }]);
+    rejectSave(Error('模拟保存失败'));
+    await pending;
+    assert.equal(f.ui.plan.value, null);
+    assert.equal(f.ui.operationProgress.value, '');
+    assert.deepEqual(f.messages, [{ message: '模拟保存失败', type: 'error' }]);
   }));
 
   await check('Beijing week boundaries across month/year and Sunday midnight', async () => {
@@ -248,13 +274,12 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     assert.equal(f.ui.selectableReleases.value.length, 0); assert.equal(f.ui.selectedReleaseRows.value.length, 0);
   }));
 
-  await check('busy, editor, global lock and development prevent selecting or submitting', () => withFixture(async f => {
+  await check('busy, editor and global lock prevent selecting or submitting', () => withFixture(async f => {
     await f.ui.switchScheduleView('release');
     for (const set of [
       value => { f.ui.busy.value = value; },
       value => { f.props.locked = value; },
       value => { f.ui.editor.value = value ? { before: {}, work_item_id: '900', node_id: 'front', user: { key: 'me' } } : null; },
-      value => { f.ui.development.value = value ? { '900': { status: 'running' } } : {}; },
     ]) {
       set(true); assert.equal(f.ui.releaseSelectionLocked.value, true);
       f.ui.toggleAllReleases(); assert.equal(f.ui.selectedReleases.value.length, 0);
@@ -264,11 +289,22 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     let resolve;
     f.state.holdRelease = new Promise(done => { resolve = done; });
     const pending = f.ui.refreshRelease(); await new Promise(setImmediate);
+    assert.equal(f.ui.operationProgress.value, '读取上线需求');
     const requests = f.calls.length;
     await f.ui.refreshRelease(); await f.ui.chooseReleasePreset(f.ui.releasePresets.value[1]);
     await f.ui.switchScheduleView('schedule');
     assert.equal(f.calls.length, requests); assert.equal(f.ui.scheduleView.value, 'release');
     resolve(); await pending; assert.equal(f.ui.busy.value, false);
+    assert.equal(f.ui.operationProgress.value, '');
+  }));
+  await check('development reads allow selecting and opening a release merge', () => withFixture(async f => {
+    await f.ui.switchScheduleView('release');
+    f.ui.development.value = { '900': { status: 'running' } };
+    assert.equal(f.ui.releaseSelectionLocked.value, false);
+    f.ui.toggleAllReleases();
+    assert.ok(f.ui.selectedReleaseRows.value.length);
+    await f.ui.mergeSelectedReleases();
+    assert.equal(f.merges.length, 1);
   }));
   console.log(`Schedule UI: ${checks} checks passed; no browser, server, network or Git writes.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

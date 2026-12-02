@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from development import DevelopmentLauncher
 from server import GuardError, git
 import test_server
 
@@ -57,6 +58,32 @@ class MergedCleanupChecks(unittest.TestCase):
         self.assertFalse(any(ref['ref'] == self.ref for ref in self.repo.refs()))
         self.assertEqual(git(self.path, 'for-each-ref', 'refs/remotes/')[1], remote_refs)
         self.assertEqual(self.repo.snapshot(self.target), before)
+
+    def test_development_protects_its_branch_while_other_cleanup_still_runs(self):
+        wt = self.worktree()
+        other = 'M-456-detached'
+        other_ref = 'refs/heads/' + other
+        self.cmd('branch', other, self.base)
+        existing = self.repo.preview_merged_cleanup(self.ref)
+        self.repo.development = development = DevelopmentLauncher(self.repo, SimpleNamespace(space_id='fixture'))
+        development.history = Mock()
+        development.history.tasks.return_value = {'123': {'branch_ref': self.ref}}
+        development.jobs['456'] = dict(public={'status': 'running'}, review=development.review_scope('456'))
+        with self.assertRaisesRegex(ValueError, '开发读取'):
+            self.repo.preview_branch_delete(other_ref)
+        development.jobs['456']['public']['status'] = 'finished'
+        development.jobs['123'] = dict(public={'status': 'running'}, review=development.review_scope('123'))
+
+        with self.assertRaisesRegex(ValueError, '开发读取'):
+            self.repo.preview_release(str(wt))
+        with self.assertRaisesRegex(ValueError, '开发读取'):
+            self.repo.cleanup_merged_branch(existing['plan'], True)
+        reasons = {row['ref']: row['reason'] for row in self.repo.merged_cleanup_list()['rows']}
+        self.assertIn('开发读取', reasons[self.ref])
+        self.assertEqual(reasons[other_ref], '')
+        plan = self.repo.preview_merged_cleanup(other_ref)
+        self.assertTrue(self.repo.cleanup_merged_branch(plan['plan'], True)['deleted'])
+        self.assertTrue(wt.is_dir())
 
     def test_pushed_but_unmerged_is_retained_and_baseline_is_required(self):
         self.cmd('update-ref', 'refs/remotes/origin/master', self.base)
@@ -261,13 +288,13 @@ class MergedCleanupChecks(unittest.TestCase):
 
 
 class MergedCleanupRequestChecks(unittest.TestCase):
-    def test_session_and_running_jobs_guard_all_routes_and_confirmation_is_forwarded(self):
+    def test_session_guards_all_routes_and_confirmation_is_forwarded(self):
         for route, method, args in (
             ('list', 'merged_cleanup_list', (True,)),
             ('preview', 'preview_merged_cleanup', ('refs/heads/incoming', True)),
             ('delete', 'cleanup_merged_branch', ('reviewed', True, True)),
         ):
-            for token, running in [('wrong', False), ('test-token', True), ('test-token', False)]:
+            for token in ('wrong', 'test-token'):
                 handler = test_server.RequestChecks.handler(self, {'Host': '127.0.0.1:8123', 'X-Session-Token': token, 'Content-Type': 'application/json'})
                 handler.path = '/api/branch/merged/' + route
                 body = json.dumps(dict(ref='refs/heads/incoming', plan='reviewed', discard_ignored=True,
@@ -275,12 +302,11 @@ class MergedCleanupRequestChecks(unittest.TestCase):
                 handler.headers['Content-Length'] = str(len(body))
                 handler.rfile = io.BytesIO(body)
                 handler.server.repo = Mock()
-                handler.server.development = SimpleNamespace(status=lambda: {'id': {'status': 'running' if running else 'ready'}})
                 replies = []
                 handler.reply = lambda *args: replies.append(args)
                 handler.do_POST()
                 called = getattr(handler.server.repo, method)
-                if token == 'test-token' and not running:
+                if token == 'test-token':
                     self.assertEqual(replies[0][0], 200)
                     called.assert_called_once_with(*args)
                 else:

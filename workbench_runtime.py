@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 APP = Path(__file__).resolve().parent
@@ -101,7 +102,17 @@ def lock_held(common):
 
 def read_instance(common):
     try:
-        with os.fdopen(checked(instance_path(common, '.json'), os.O_RDONLY)) as source:
+        path = instance_path(common, '.json')
+        for attempt in range(6):
+            try:
+                fd = checked(path, os.O_RDONLY)
+                break
+            except PermissionError:
+                # Windows can deny the open briefly while another process replaces the file.
+                if not platform.IS_WINDOWS or attempt == 5:
+                    raise
+                time.sleep(0.04)
+        with os.fdopen(fd) as source:
             data = json.loads(source.read(8193))
         if (not isinstance(data, dict) or data.get('common') != common or data.get('app') != str(APP)
                 or type(data.get('pid')) is not int or data['pid'] <= 1

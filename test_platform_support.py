@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 import platform_support as platform
+import workbench_runtime as runtime
 from server import Handler
 from windows.bridge import main as bridge_main
 
@@ -33,7 +34,9 @@ class WindowsPlatformChecks(unittest.TestCase):
         sid = 'S-1-5-21-100-200-300-1001'
         cases = [
             (f'O:{sid}D:PAI(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', True),
-            (f'O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;OW)(A;;FA;;;S-1-3-4)', True),
+            (f'O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;OW)', True),
+            (f'O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;S-1-3-4)', True),
+            (f'O:{sid}D:(A;;FA;;;OW)', False),
             (f'O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;WD)', False),
             (f'O:BAD:(A;;FA;;;{sid})', False),
             (f'O:{sid}', False),
@@ -47,6 +50,18 @@ class WindowsPlatformChecks(unittest.TestCase):
              patch.object(platform, '_security_descriptor') as descriptor:
             self.assertFalse(platform.private_windows_path('fixture'))
             descriptor.assert_not_called()
+
+    def test_windows_runtime_descriptor_retries_short_read_contention(self):
+        with patch.object(platform, 'IS_WINDOWS', True), patch.object(runtime.time, 'sleep') as pause, \
+             patch.object(runtime, 'checked', side_effect=[PermissionError(), FileNotFoundError()]) as checked:
+            self.assertIsNone(runtime.read_instance('fixture'))
+            self.assertEqual(checked.call_count, 2)
+            pause.assert_called_once()
+        with patch.object(platform, 'IS_WINDOWS', True), patch.object(runtime.time, 'sleep'), \
+             patch.object(runtime, 'checked', side_effect=PermissionError()) as checked:
+            with self.assertRaises(PermissionError):
+                runtime.read_instance('fixture')
+            self.assertEqual(checked.call_count, 6)
 
     def test_cmd_shims_resolve_to_node_without_shell_expansion(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -105,8 +105,13 @@ class Repository:
         self.branch_delete_plans = {}
         self.merged_cleanup_plans = {}
         self.history = None
+        self.development = None
         self.resolver = ConflictResolver(git)
         self.batch = BatchMerger(self)
+
+    def guard_development(self, path=None, ref=None):
+        if self.development:
+            self.development.guard_worktree(path, ref)
 
     def common_dir(self, path):
         return str(Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")[1].removesuffix("\n")).resolve())
@@ -292,6 +297,7 @@ class Repository:
         self.batch.guard()
         self.resolver.guard()
         path = self.target(path)
+        self.guard_development(path)
         directory = Path(path)
         tree = next(w for w in self.worktrees() if str(Path(w['path']).resolve()) == path)
         if path == str(Path(self.root).resolve()) or not (directory / '.git').is_file():
@@ -439,6 +445,7 @@ class Repository:
         item = next((r for r in self.refs() if r['ref'] == ref and r['ref'].startswith('refs/heads/')), None)
         if not item:
             raise GuardError('只能删除当前仓库已存在的本地分支。')
+        self.guard_development(ref=ref)
         branch = item['name']
         occupied = [w['path'] for w in self.worktrees() if w['branch'] == branch]
         if occupied:
@@ -519,6 +526,7 @@ class Repository:
         item = next((r for r in self.refs() if r['ref'] == ref and r['ref'].startswith('refs/heads/')), None)
         if not item:
             raise GuardError('只能清理当前仓库已存在的本地分支。')
+        self.guard_development(ref=ref)
         branch = item['name']
         if branch in ('main', 'pre', 'test') or 'sentry' in branch.casefold():
             raise GuardError('环境分支和 Sentry 分支保留，不参与批量清理。')
@@ -630,6 +638,7 @@ class Repository:
             raise GuardError('请先核对分支并明确确认更新。')
         state = self.snapshot(path)
         path = state['path']
+        self.guard_development(path)
         if state['update_blocked']:
             raise GuardError(state['update_blocked'])
         if state['branch'] != branch or state['head'] != head:
@@ -739,6 +748,9 @@ class Repository:
                    for values in (sources, targets)):
             raise GuardError('合并来源与目标无效，请重新选择分支。')
         selected = self.batch._targets(targets)
+        for target in selected:
+            if target['path']:
+                self.guard_development(target['path'])
         configured = sorted(git(self.root, 'remote')[1].splitlines(), key=len, reverse=True)
         remote_refs = {'origin': {'refs/heads/' + target['branch'] for target in selected}}
         for ref in sources:
@@ -831,7 +843,7 @@ class Repository:
         state = self.snapshot(path)
         if not isinstance(branch, str) or not branch or state['branch'] != branch:
             raise GuardError('工作区分支已变化，请刷新列表后重试。')
-        self.resolver.guard()
+        self.resolver.guard(state['path'])
         project_path = self.worktrees()[0]['path']
         if not Path(project_path).is_dir() or self.common_dir(project_path) != self.common:
             raise GuardError('项目主目录不可用或仓库归属已变化，请重新检查项目。')
@@ -888,6 +900,7 @@ class Repository:
             plan = self.plans.pop(plan_id, None) if isinstance(plan_id, str) else None
         if not plan or time.monotonic() - plan["time"] >= 600:
             raise GuardError("预览已失效，请重新预览。")
+        self.guard_development(plan["path"])
         parallel = plan.get('parallel', False)
         check_refs = plan.get('check_refs')
         self.resolver.guard(plan["path"] if parallel else None)
@@ -918,6 +931,8 @@ class Repository:
                            "--", plan["sha"], allowed=(0, 1, 128), display=True)
         after = self.snapshot(plan["path"])
         kind = "conflicts" if after["conflicts"] else "pending" if "MERGE_HEAD" in after["operations"] else "unchanged" if code == 0 else "failed"
+        batch_scope = plan.get('batch_scope')
+        scope = batch_scope(after['conflicts']) if batch_scope and kind in ('conflicts', 'pending') else None
         reused = 0
         update = plan.get('update')
         if kind == "conflicts" or (update and kind == "pending"):
@@ -938,7 +953,10 @@ class Repository:
             if self.history:
                 options['on_update'] = lambda public: self.history.resolution(plan.get('_history_id'), public)
             after["resolution"] = self.resolver.start(plan["path"], conflict_state, **options)
-        return dict(kind=kind, output=output, state=after, reused=reused)
+        result = dict(kind=kind, output=output, state=after, reused=reused)
+        if scope is not None:
+            result['batch_scope'] = scope
+        return result
 
     def resolution_context(self, path):
         self.batch.guard()
@@ -1009,6 +1027,7 @@ class Repository:
         if not plan or time.monotonic() - plan['time'] >= 600:
             raise GuardError('修复预览已失效，请重新检查修复。')
         context = plan['context']
+        self.guard_development(context['path'])
         if self.resolution_context(context['path']) != context:
             raise GuardError('预览后内容、索引或分支已变化，未暂存，请重新检查修复。')
         path, files = context['path'], context['files']
@@ -1149,6 +1168,7 @@ class Repository:
             raise GuardError("改动检查已失效，请重新读取。")
         before = plan["context"]
         path = before["state"]["path"]
+        self.guard_development(path)
         message = commit_message(message, before["state"]["branch"], self.bibase)
         if (not isinstance(files, list) or any(not isinstance(name, str) for name in files) or
                 len(files) != len(set(files)) or not set(files).issubset({entry["path"] for entry in before["files"]})):
@@ -1233,6 +1253,7 @@ class Repository:
             raise GuardError("提交预览已失效，请重新预览。")
         before = plan["context"]
         path = before["state"]["path"]
+        self.guard_development(path)
         mode = plan.get("mode", "merge")
         parallel = plan.get('parallel', False)
         if self.commit_context(path, mode, parallel=parallel) != before:
@@ -1616,8 +1637,6 @@ class Handler(BaseHTTPRequestHandler):
                     raise GuardError('合并更新检查已失效，请重新预览。')
                 result = repo.batch.preview(data)
             elif self.path == '/api/batch/start':
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后开始批量合并。')
                 result = repo.batch.start(data.get('plan'), data.get('auto_commit'))
             elif self.path == '/api/batch/push/preview':
                 result = repo.batch.preview_push(data.get('id'))
@@ -1628,22 +1647,17 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/api/batch/cancel':
                 result = repo.batch.cancel(data.get('id'))
             elif self.path == '/api/batch/repair':
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后修复。')
                 result = repo.batch.repair(data.get('id'), data.get('index'))
             elif self.path == '/api/batch/resume/preview':
                 result = repo.batch.preview_resume(data.get('id'), data.get('index'))
             elif self.path == '/api/batch/resume':
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后继续批量合并。')
-                result = repo.batch.resume(data.get('plan'))
+                result = repo.batch.resume(data.get('plan'), data.get('confirm_additional'))
             elif self.path == "/api/services/status":
                 result = self.server.services.status(force=data.get('refresh') is True)
                 if testing:
                     result['testing'] = testing.status()
             elif self.path == "/api/testing/start":
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后测试。')
+                self.server.development.guard_worktree(data.get('path'))
                 result = self.server.testing.start(data)
             elif self.path == "/api/services/start/preview":
                 if not isinstance(self.server.services, BackendServices):
@@ -1732,16 +1746,12 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/target":
                 result = repo.prepare_target(data.get("ref"))
             elif self.path == '/api/branch/update':
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后更新分支。')
                 if isinstance(self.server.services, BackendServices):
                     self.server.services.guard_update(data.get('path'))
                 result = repo.update_branch(data.get('path'), data.get('branch'), data.get('head'), data.get('confirmed'))
             elif self.path == '/api/codex/new':
                 result = repo.open_codex_conversation(data.get('path'), data.get('branch'))
             elif self.path in ('/api/branch/merged/list', '/api/branch/merged/preview', '/api/branch/merged/delete'):
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后清理分支。')
                 if self.path.endswith('/list'):
                     result = repo.merged_cleanup_list(data.get('discard_ignored', False))
                 elif self.path.endswith('/preview'):
@@ -1749,21 +1759,15 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     result = repo.cleanup_merged_branch(data.get('plan'), data.get('confirmation'), data.get('discard_confirmation'))
             elif self.path in ('/api/branch/delete/preview', '/api/branch/delete'):
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后删除分支。')
                 options = {'force': data['force']} if 'force' in data else {}
                 result = (repo.preview_branch_delete(data.get('ref'), **options) if self.path.endswith('/preview')
                           else repo.delete_branch(data.get('plan'), confirmation=data.get('confirmation')))
             elif self.path in ('/api/worktree/release/preview', '/api/worktree/release'):
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后释放工作区。')
                 result = (repo.preview_release(data.get('path'), force=data.get('force', False)) if self.path.endswith('/preview')
                           else repo.release_worktree(data.get('plan'), confirmation=data.get('confirmation')))
             elif self.path == "/api/status":
                 result = repo.snapshot(data.get("path"))
             elif self.path == '/api/merge/prepare':
-                if any(job['status'] == 'running' for job in self.server.development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后更新分支。')
                 if isinstance(self.server.services, BackendServices):
                     targets = data.get('targets')
                     if isinstance(targets, list) and all(isinstance(ref, str) for ref in targets):
@@ -1778,9 +1782,6 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/api/conflicts/preview':
                 result = repo.preview_resolution(data.get('path'))
             elif self.path == '/api/conflicts/resolve':
-                development = getattr(self.server, 'development', None)
-                if development and any(job['status'] == 'running' for job in development.status().values()):
-                    raise GuardError('开发读取任务仍在运行，请等待结束后确认修复。')
                 result = repo.confirm_resolution(data.get('plan'), data.get('confirmed'))
             elif self.path == "/api/changes":
                 result = repo.preview_changes(data.get("path"))
@@ -1848,7 +1849,7 @@ def main():
             except (ScheduleError, ValueError):
                 server.schedule = FeishuProject(config={})
                 server.feishu_warning = '保存的飞书配置无效；本次已停用飞书入口，请在项目设置重新验证关联。'
-            server.development = DevelopmentLauncher(repo, server.schedule)
+            server.development = repo.development = DevelopmentLauncher(repo, server.schedule)
             service_class = BackendServices if service_options(repo.root).get('kind') == 'backend' else WorktreeServices
             server.services = service_class(repo, registered.get('service'))
             server.testing = BranchTestingLauncher(repo, server.services)
@@ -1879,7 +1880,12 @@ def main():
         command = [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), '--repo', repo.root,
                    '--port', str(server.server_port), '--no-browser']
         try:
-            os.execve(sys.executable, command, environment)
+            if platform.IS_WINDOWS:
+                # Windows CRT exec does not reliably preserve argv with spaces or redirected logs.
+                subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL,
+                                 stdout=sys.stdout, stderr=sys.stderr, close_fds=True, **platform.child_options())
+            else:
+                os.execve(sys.executable, command, environment)
         except OSError:
             raise WorkbenchRuntimeError('工作台重启启动失败，请通过启动器重新启动并连接。') from None
 

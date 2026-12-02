@@ -97,7 +97,7 @@ def private_windows_path(path):
     owner = re.search(r'O:(.*?)(?:G:|D:|S:|$)', descriptor)
     if not owner or owner[1] != sid or 'D:' not in descriptor:
         return False
-    # OWNER RIGHTS refers to the owner, verified above as the current user.
+    # OWNER RIGHTS refers to the owner already verified as the current user.
     allowed = {sid, 'SY', 'BA', 'OW', 'S-1-3-4', 'S-1-5-18', 'S-1-5-32-544'}
     entries = re.findall(r'\(([^()]*)\)', descriptor)
     grants = []

@@ -275,9 +275,9 @@ class ReleaseChecks(unittest.TestCase):
 
 
 class ReleaseRequestChecks(unittest.TestCase):
-    def test_routes_require_token_check_development_and_forward_only_plan_or_path(self):
+    def test_routes_require_token_and_forward_only_plan_or_path(self):
         for route, method, argument in [('preview', 'preview_release', '/fixture'), ('', 'release_worktree', 'id')]:
-            for token, running in [('wrong', False), ('test-token', True), ('test-token', False)]:
+            for token in ('wrong', 'test-token'):
                 handler = test_server.RequestChecks.handler(self, {'Host': '127.0.0.1:8123', 'X-Session-Token': token,
                                                        'Content-Type': 'application/json'})
                 handler.path = '/api/worktree/release' + ('/preview' if route else '')
@@ -285,11 +285,10 @@ class ReleaseRequestChecks(unittest.TestCase):
                 handler.headers['Content-Length'] = str(len(body))
                 handler.rfile = io.BytesIO(body)
                 handler.server.repo = Mock()
-                handler.server.development = SimpleNamespace(status=lambda: {'id': {'status': 'running' if running else 'ready'}})
                 replies = []
                 handler.reply = lambda *args: replies.append(args)
                 handler.do_POST()
-                if token == 'test-token' and not running:
+                if token == 'test-token':
                     self.assertEqual(replies[0][0], 200)
                     options = dict(force=True) if route else dict(confirmation=True)
                     getattr(handler.server.repo, method).assert_called_once_with(argument, **options)

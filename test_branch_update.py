@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import server
+from development import DevelopmentLauncher
 from server import GIT, GuardError
 import test_server
 
@@ -84,6 +85,20 @@ class BranchUpdateChecks(unittest.TestCase):
         self.assertEqual((result['status'], result['state']['head']), ('updated', self.incoming))
         self.assertEqual(self.repo.snapshot(self.target), before)
         self.assertEqual((self.path / 'keep.txt').read_text(), 'other worktree edits')
+
+    def test_running_development_only_blocks_updates_in_its_own_worktree(self):
+        directory = Path(self.temp.name) / 'requirements'
+        self.cmd('worktree', 'add', '-b', 'M-123-development', '--', str(directory), self.base)
+        self.repo.development = development = DevelopmentLauncher(self.repo, None)
+        review = development.review_scope('123')
+        development.jobs['123'] = dict(public={'status': 'running'}, review=review)
+        before = self.repo.snapshot(str(directory))
+        with patch.object(server, 'git', wraps=server.git) as command:
+            with self.assertRaisesRegex(ValueError, 'M-123-development.*正在进行开发读取'):
+                self.update(path=str(directory), branch='M-123-development')
+            self.assertFalse(any('fetch' in call.args for call in command.call_args_list))
+        self.assertEqual(self.update()['state']['head'], self.incoming)
+        self.assertEqual(self.repo.snapshot(str(directory)), before)
 
     def test_divergence_preserves_both_histories_and_starts_codex_review(self):
         (self.path / 'local.txt').write_text('local history')
@@ -329,8 +344,8 @@ class BranchUpdateChecks(unittest.TestCase):
 
 
 class RequestChecks(unittest.TestCase):
-    def test_token_confirmation_payload_and_development_guard_without_http_server(self):
-        for token, running in (('wrong', False), ('test-token', True), ('test-token', False)):
+    def test_token_and_confirmation_payload_without_http_server(self):
+        for token in ('wrong', 'test-token'):
             handler = test_server.RequestChecks().handler({'Host': '127.0.0.1:8123', 'X-Session-Token': token,
                                                           'Content-Type': 'application/json'})
             body = json.dumps(dict(path='/fixture', branch='target', head='abc', confirmed=True)).encode()
@@ -340,10 +355,9 @@ class RequestChecks(unittest.TestCase):
             operation = Mock(return_value={'status': 'updated'})
             handler.server.repo = SimpleNamespace(update_branch=operation)
             handler.server.services = SimpleNamespace()
-            handler.server.development = SimpleNamespace(status=lambda: {'fixture': {'status': 'running'}} if running else {})
             handler.reply = Mock()
             handler.do_POST()
-            if token == 'test-token' and not running:
+            if token == 'test-token':
                 operation.assert_called_once_with('/fixture', 'target', 'abc', True)
                 handler.reply.assert_called_once_with(200, {'status': 'updated'})
             else:
