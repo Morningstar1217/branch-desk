@@ -453,7 +453,7 @@ createApp({
       finally { projectBusy.value = false; }
     }
     async function connectProject(project, start = false) {
-      if (!project || projectBusy.value || projectSwitchLocked.value) return;
+      if (!project || project.id === currentProjectId.value || projectBusy.value || projectSwitchLocked.value) return;
       if (view.value === 'schedule' && !await schedulePanel.value?.requestLeave()) return;
       if (projectSwitchLocked.value) return;
       pendingProject.value = project;

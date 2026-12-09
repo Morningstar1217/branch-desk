@@ -612,6 +612,38 @@ class RequestChecks(unittest.TestCase):
             with self.assertRaises(GuardError):
                 self.handler(headers).headers_ok()
 
+    def test_project_switch_allows_only_a_same_site_workbench_document(self):
+        navigation = {"Host": "127.0.0.1:8123", "Sec-Fetch-Site": "same-site",
+                      "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+        for path, extra, status in (
+                ("/", {}, 200),
+                ("/", {"Sec-Fetch-Site": "cross-site"}, 403),
+                ("/", {"Sec-Fetch-Dest": "iframe"}, 403),
+                ("/", {"Sec-Fetch-Mode": "cors"}, 403),
+                ("/api/projects", {}, 403)):
+            with self.subTest(path=path, headers=extra):
+                handler = self.handler({**navigation, **extra})
+                handler.path = path
+                handler.reply = Mock()
+                handler.do_GET()
+                self.assertEqual(handler.reply.call_args.args[0], status)
+
+    def test_connecting_to_current_project_does_not_probe_its_own_server(self):
+        from platform_config import project_id
+
+        repo = SimpleNamespace(root="/fixture", common="/fixture/.git",
+                               batch=SimpleNamespace(guard=Mock()))
+        handler = self.handler({})
+        handler.path = "/api/projects/connect"
+        handler.reply = Mock()
+        handler.server.projects = SimpleNamespace(registered=Mock(return_value={"path": repo.root}))
+        with patch("server.repository", return_value=(repo.root, repo.common)), patch("launch_codex.launch") as launch:
+            handler.project_action(repo, {"id": project_id(repo.common), "start": False})
+        launch.assert_not_called()
+        handler.reply.assert_called_once_with(200, {
+            "status": "running", "repo": repo.root, "url": "http://127.0.0.1:8123/#test-token",
+        })
+
     def test_api_requires_token_and_json(self):
         for extra in ({}, {"X-Session-Token": "wrong"}, {"X-Session-Token": "test-token", "Content-Type": "text/plain"}):
             handler = self.handler({"Host": "127.0.0.1:8123", **extra})

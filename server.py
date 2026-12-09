@@ -1517,13 +1517,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # Request URLs/headers may contain session credentials.
 
-    def headers_ok(self):
+    def headers_ok(self, *, workbench_document=False):
         origin = "http://127.0.0.1:" + str(self.server.server_port)
         if self.headers.get("Host") != origin.removeprefix("http://"):
             raise GuardError("非法 Host")
         if self.headers.get("Origin") not in (None, origin):
             raise GuardError("拒绝跨站请求")
-        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+        site = self.headers.get("Sec-Fetch-Site")
+        if site not in (None, "same-origin", "none") and not (
+                workbench_document and site == "same-site"
+                and self.headers.get("Sec-Fetch-Mode") == "navigate"
+                and self.headers.get("Sec-Fetch-Dest") == "document"):
             raise GuardError("拒绝跨站请求")
 
     def reply(self, status, data, content_type="application/json; charset=utf-8"):
@@ -1545,7 +1549,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            self.headers_ok()
+            # A switch between localhost ports is a same-site document navigation.
+            self.headers_ok(workbench_document=self.path == "/")
             route = urlsplit(self.path)
             if route.path in ('/api/projects', '/api/projects/metadata', '/api/preferences'):
                 if not secrets.compare_digest(self.headers.get('X-Session-Token', ''), self.server.token):
@@ -1647,7 +1652,12 @@ class Handler(BaseHTTPRequestHandler):
             requested = data.get('start', False)
             if type(requested) is not bool:
                 raise GuardError('启动选择无效。')
-            result = launch(root, common, requested)
+            if common == repo.common:
+                # The single-threaded server cannot probe itself through /api/runtime.
+                result = dict(status='running', repo=root,
+                              url=f'http://127.0.0.1:{self.server.server_port}/#{self.server.token}')
+            else:
+                result = launch(root, common, requested)
         else:
             return self.reply(404, {'error': '接口不存在'})
         return self.reply(200, result)

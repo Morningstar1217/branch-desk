@@ -1234,6 +1234,14 @@ async function unlinkFixture(f, count = 2) {
     assert.equal(f.assigned, 'http://127.0.0.1:8765/#project-token');
     assert.equal(ui.overview.value.root, '/fixture');
   });
+  await check('choosing the current project does not request a connection', async f => {
+    await f.ui.loadProjects();
+    const project = f.ui.projects.value.find(item => item.id === f.ui.currentProjectId.value);
+    assert(project);
+    await f.ui.connectProject(project);
+    assert.equal(f.calls.filter(call => call.route === 'projects/connect').length, 0);
+    assert.equal(f.assigned, undefined);
+  });
   await check('stopped project opens a status prompt and starts only on explicit action', async f => {
     const ui = f.ui, project = { id: 'b'.repeat(64), path: '/stopped', name: '未启动项目' };
     f.projectStatus = 'stopped';
