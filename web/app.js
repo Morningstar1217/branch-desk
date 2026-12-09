@@ -459,7 +459,23 @@ createApp({
       pendingProject.value = project;
       projectBusy.value = true; projectError.value = ''; projectConnectStatus.value = '';
       try {
-        const result = await api('projects/connect', { id: project.id, start });
+        if (start) projectConnectStatus.value = '正在启动目标工作台，连接就绪后会自动切换。';
+        let result = await api('projects/connect', { id: project.id, start });
+        if (result.status === 'starting') {
+          projectConnectStatus.value = '正在启动目标工作台，连接就绪后会自动切换。';
+          if (!projectDialog.value?.open) projectDialog.value?.showModal();
+          const deadline = Date.now() + 90000;
+          while (result.status === 'starting' && !navigationStopped && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            if (navigationStopped) return;
+            result = await api('projects/connect', { id: project.id, start: false });
+          }
+          if (navigationStopped) return;
+          if (result.status === 'starting') {
+            projectConnectStatus.value = '后台启动尚未确认。请稍后重新选择该项目以检查状态。';
+            return;
+          }
+        }
         if (!['running', 'started'].includes(result.status)) {
           projectConnectStatus.value = '工作台后台未运行。点击“启动工作台”后才会启动后台。';
           if (!projectDialog.value?.open) projectDialog.value?.showModal();

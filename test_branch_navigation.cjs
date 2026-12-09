@@ -1253,6 +1253,30 @@ async function unlinkFixture(f, count = 2) {
     assert.deepEqual(plain(f.calls.filter(call => call.route === 'projects/connect').map(call => call.data.start)), [false, true]);
     assert.equal(f.assigned, 'http://127.0.0.1:8765/#project-token');
   });
+  await check('slow project start polls without launching another backend and switches when ready', async f => {
+    const ui = f.ui, project = { id: 'b'.repeat(64), path: '/stopped', name: '未启动项目' };
+    const ticks = [];
+    f.context.setTimeout = (callback, ms) => { if (ms === 1000) ticks.push(callback); };
+    const results = [{ status: 'starting' }, { status: 'starting' },
+      { status: 'started', url: 'http://127.0.0.1:8765/#project-token' }];
+    f.handlers['projects/connect'] = () => results.shift();
+    const pending = ui.connectProject(project, true);
+    await f.settle();
+    assert.match(ui.projectConnectStatus.value, /正在启动.*自动切换/);
+    assert.equal(ui.projectError.value, '');
+    assert.equal(ui.projectBusy.value, true);
+    await ui.connectProject(project, true);
+    for (let poll = 0; poll < 2; poll++) {
+      assert.equal(ticks.length, 1);
+      ticks.shift()();
+      await f.settle();
+    }
+    await pending;
+    assert.deepEqual(plain(f.calls.filter(call => call.route === 'projects/connect').map(call => call.data.start)),
+      [true, false, false]);
+    assert.equal(ui.projectError.value, '');
+    assert.equal(f.assigned, 'http://127.0.0.1:8765/#project-token');
+  });
   await check('renaming a project does not resubmit unchanged service or Feishu configuration', async f => {
     const ui = f.ui;
     await ui.loadProjects();

@@ -644,6 +644,32 @@ class RequestChecks(unittest.TestCase):
             "status": "running", "repo": repo.root, "url": "http://127.0.0.1:8123/#test-token",
         })
 
+    def test_project_connect_reports_starting_and_preserves_start_failure(self):
+        from platform_config import project_id
+        from workbench_runtime import RuntimeError as WorkbenchRuntimeError
+
+        other = ("/target", "/target/.git")
+        project = {"id": project_id(other[1]), "start": True}
+        handler = self.handler({"Host": "127.0.0.1:8123", "X-Session-Token": "test-token",
+                                "Content-Type": "application/json"})
+        handler.path = "/api/projects/connect"
+        handler.reply = Mock()
+        handler.server.repo = SimpleNamespace(root="/source", common="/source/.git",
+                                             batch=SimpleNamespace(guard=Mock()))
+        handler.server.projects = SimpleNamespace(registered=Mock(return_value={"path": other[0]}))
+        connect = Mock(side_effect=[{"status": "starting"}, WorkbenchRuntimeError("启动未完成")])
+        handler.server.project_launches = SimpleNamespace(connect=connect)
+        with patch("server.repository", return_value=other):
+            for start in (True, False):
+                body = json.dumps({**project, "start": start}).encode()
+                handler.headers["Content-Length"] = str(len(body))
+                handler.rfile = io.BytesIO(body)
+                handler.do_POST()
+        self.assertEqual([entry.args for entry in connect.call_args_list],
+                         [(*other, True), (*other, False)])
+        self.assertEqual([entry.args for entry in handler.reply.call_args_list],
+                         [(200, {"status": "starting"}), (400, {"error": "启动未完成"})])
+
     def test_api_requires_token_and_json(self):
         for extra in ({}, {"X-Session-Token": "wrong"}, {"X-Session-Token": "test-token", "Content-Type": "text/plain"}):
             handler = self.handler({"Host": "127.0.0.1:8123", **extra})

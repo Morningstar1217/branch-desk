@@ -125,7 +125,8 @@ internal sealed class DeskWindow : Form
         using var process = Process.Start(start) ?? throw new IOException("无法启动工作台连接程序。");
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        bool starting = arguments.Length > 0 && arguments[0] == "connect" && arguments.Contains("--start");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(starting ? 90 : 40));
         try { await process.WaitForExitAsync(timeout.Token); }
         catch (OperationCanceledException)
         {

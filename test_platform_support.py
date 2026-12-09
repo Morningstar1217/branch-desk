@@ -1,6 +1,7 @@
 """Local platform behavior exercised without starting services or native UI."""
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -186,3 +187,36 @@ class WindowsPlatformChecks(unittest.TestCase):
              patch('sys.stdout', new_callable=io.StringIO):
             self.assertEqual(bridge_main(), 1)
             shutdown.assert_not_called()
+class ProjectStartupChecks(unittest.TestCase):
+    def test_slow_launch_outlives_previous_ten_second_limit(self):
+        from launch_codex import launch
+
+        result = {'status': 'running', 'url': 'http://127.0.0.1:8123/#fixture'}
+        with tempfile.TemporaryFile() as log, patch('launch_codex.directory'), \
+                patch('launch_codex.FileLock'), patch('launch_codex.checked', return_value=os.dup(log.fileno())), \
+                patch('launch_codex.subprocess.Popen') as spawn, patch('launch_codex.time.sleep'), \
+                patch('launch_codex.STARTUP_TIMEOUT', 60), \
+                patch('launch_codex.time.monotonic', side_effect=[0, 0, 14]), \
+                patch('launch_codex.status', side_effect=[{'status': 'not_running'}, {'status': 'not_running'}, result]):
+            spawn.return_value.poll.return_value = None
+            self.assertEqual(launch('/fixture', '/fixture/.git', True),
+                             {**result, 'status': 'started', 'repo': '/fixture'})
+            spawn.assert_called_once()
+
+    def test_project_polls_join_launch_instead_of_spawning_again(self):
+        from concurrent.futures import Future
+        from launch_codex import ProjectLaunches, launch
+
+        job = Future()
+        target = ('/fixture', '/fixture/.git')
+        with patch('launch_codex.ThreadPoolExecutor') as executor, patch('launch_codex.directory', return_value=False):
+            executor.return_value.submit.return_value = job
+            launches = ProjectLaunches()
+            self.addCleanup(launches.close)
+            self.assertEqual(launches.connect(*target, True), {'status': 'starting'})
+            self.assertEqual(launches.connect(*target, False), {'status': 'starting'})
+            self.assertEqual(launches.connect(*target, True), {'status': 'starting'})
+            executor.return_value.submit.assert_called_once_with(launch, *target, True)
+            result = {'status': 'started', 'url': 'http://127.0.0.1:8123/#fixture'}
+            job.set_result(result)
+            self.assertEqual(launches.connect(*target, False), result)

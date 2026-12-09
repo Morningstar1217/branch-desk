@@ -91,15 +91,16 @@ class ProjectRegistryChecks(unittest.TestCase):
         other = self.registry.add(str(second))
         repo = SimpleNamespace(root=str(self.repo), common=str(self.repo / '.git'), batch=SimpleNamespace(guard=Mock()))
         handler = Handler.__new__(Handler)
-        handler.server = SimpleNamespace(projects=self.registry)
+        launcher = Mock()
+        launcher.connect.return_value = {'status': 'not_running'}
+        handler.server = SimpleNamespace(projects=self.registry, project_launches=launcher)
         handler.reply = Mock(side_effect=lambda code, data: (code, data))
         handler.path = '/api/projects/connect'
-        with patch('launch_codex.launch', return_value={'status': 'not_running'}) as launch:
-            self.assertEqual(handler.project_action(repo, {'id': other['id'], 'start': False})[1]['status'], 'not_running')
-            launch.assert_called_once_with(str(second.resolve()), str((second / '.git').resolve()), False)
-            with self.assertRaisesRegex(Exception, '未登记'):
-                handler.project_action(repo, {'id': 'a' * 64, 'start': True})
-            launch.assert_called_once()
+        self.assertEqual(handler.project_action(repo, {'id': other['id'], 'start': False})[1]['status'], 'not_running')
+        launcher.connect.assert_called_once_with(str(second.resolve()), str((second / '.git').resolve()), False)
+        with self.assertRaisesRegex(Exception, '未登记'):
+            handler.project_action(repo, {'id': 'a' * 64, 'start': True})
+        launcher.connect.assert_called_once()
         handler.path = '/api/projects/remove'
         self.assertEqual(handler.project_action(repo, {'id': other['id']})[0], 200)
         self.assertTrue((second / '.git').is_dir())

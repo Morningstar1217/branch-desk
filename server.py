@@ -1648,7 +1648,6 @@ class Handler(BaseHTTPRequestHandler):
             root, common = repository(entry['path'])
             if project_id(common) != data['id']:
                 raise GuardError('项目目录的 Git 身份已变化，请移出后重新登记。')
-            from launch_codex import launch
             requested = data.get('start', False)
             if type(requested) is not bool:
                 raise GuardError('启动选择无效。')
@@ -1657,7 +1656,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = dict(status='running', repo=root,
                               url=f'http://127.0.0.1:{self.server.server_port}/#{self.server.token}')
             else:
-                result = launch(root, common, requested)
+                try:
+                    result = self.server.project_launches.connect(root, common, requested)
+                except WorkbenchRuntimeError as error:
+                    raise GuardError(str(error)) from None
         else:
             return self.reply(404, {'error': '接口不存在'})
         return self.reply(200, result)
@@ -1909,6 +1911,8 @@ def open_browser(url):
 
 
 def main():
+    from launch_codex import ProjectLaunches
+
     parser = argparse.ArgumentParser(description="Branch Desk · 本地开发工作台")
     parser.add_argument("--repo", required=True, help="Git 仓库或任一 worktree 的绝对路径")
     parser.add_argument("--port", type=int, default=0, help="默认自动分配空闲端口")
@@ -1936,6 +1940,7 @@ def main():
                 server.schedule = FeishuProject(config={})
                 server.feishu_warning = '保存的飞书配置无效；本次已停用飞书入口，请在项目设置重新验证关联。'
             server.development = repo.development = DevelopmentLauncher(repo, server.schedule)
+            server.project_launches = ProjectLaunches()
             service_class = BackendServices if service_options(repo.root).get('kind') == 'backend' else WorktreeServices
             server.services = service_class(repo, registered.get('service'))
             url = f"http://127.0.0.1:{server.server_port}/#{server.token}"
@@ -1950,6 +1955,8 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            if hasattr(server, 'project_launches'):
+                server.project_launches.close()
             repo.batch.close()
             if hasattr(server, 'development'):
                 server.development.close()

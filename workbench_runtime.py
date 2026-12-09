@@ -26,6 +26,10 @@ class RuntimeError(Exception):
     pass
 
 
+class LockBusy(RuntimeError):
+    pass
+
+
 def checked(path, flags):
     fd = os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     info = os.fstat(fd)
@@ -76,7 +80,7 @@ class FileLock:
         except BlockingIOError:
             os.close(self.fd)
             self.fd = None
-            raise RuntimeError('该仓库的工作台已运行或正在启动，请稍后重新打开。') from None
+            raise LockBusy('该仓库的工作台已运行或正在启动，请稍后重新打开。') from None
         return self
 
     def __exit__(self, *_):
@@ -85,9 +89,9 @@ class FileLock:
             self.fd = None
 
 
-def lock_held(common):
+def lock_held(common, suffix='.lock'):
     try:
-        fd = checked(instance_path(common, '.lock'), os.O_RDWR if platform.IS_WINDOWS else os.O_RDONLY)
+        fd = checked(instance_path(common, suffix), os.O_RDWR if platform.IS_WINDOWS else os.O_RDONLY)
     except FileNotFoundError:
         return False
     try:

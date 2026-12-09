@@ -2,7 +2,7 @@
 
 本地 Git 开发工作台，在一个窗口中管理多个项目、分支和 worktree，完成差异审查、合并、提交与推送。
 
-当前页面 `2026.12.09.1`，Windows 安装程序文件版本 `2026.12.9.1`。下方截图来自上一版 Windows 桌面应用连接 Branch Desk 自身的仓库。完整变更与验收见[开发与历史记录](docs/development-notes.md#202612091)。
+当前页面 `2026.12.09.2`，Windows 安装程序文件版本 `2026.12.9.2`。下方截图来自上一版 Windows 桌面应用连接 Branch Desk 自身的仓库。完整变更与验收见[开发与历史记录](docs/development-notes.md#202612092)。
 
 ![Branch Desk：真实项目的分支侧栏与批量合并菜单](docs/screenshots/windows-branch-overview.png)
 
@@ -24,7 +24,7 @@
 2. 从桌面或开始菜单打开 **Branch Desk**。
 3. 点击“添加项目”，选择已克隆到本机的 Git 仓库。已登记的项目可直接选择，再点“打开工作台”。
 
-如未取得安装包，也可从源码运行。Windows 发行文件和验证范围见[Windows 发布验证说明](docs/发布验证说明.md#windows-20261291)。
+如未取得安装包，也可从源码运行。Windows 发行文件和验证范围见[Windows 发布验证说明](docs/发布验证说明.md#windows-20261292)。
 
 ### 从源码运行
 

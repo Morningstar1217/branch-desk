@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Return a private workbench URL; only --start may start its local service."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import platform_support as platform
@@ -8,8 +9,12 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from workbench_runtime import (APP, FileLock, RuntimeError, checked, directory,
-                               instance_path, status)
+from workbench_runtime import (APP, FileLock, LockBusy, RuntimeError, checked, directory,
+                               instance_path, lock_held, status)
+
+
+STARTUP_TIMEOUT = 60 if platform.IS_WINDOWS else 10
+START_LOCK = '.start.lock'
 
 
 def repository(path):
@@ -26,11 +31,10 @@ def repository(path):
 
 
 def launch(repo, common, start=False):
-    result = status(common)
-    if not start or result['status'] == 'running':
-        return dict(result, repo=repo)
+    if not start:
+        return dict(status(common), repo=repo)
     directory(create=True)
-    with FileLock(instance_path(common, '.start.lock')):
+    with FileLock(instance_path(common, START_LOCK)):
         result = status(common)
         if result['status'] == 'running':
             return dict(result, repo=repo)
@@ -39,7 +43,7 @@ def launch(repo, common, start=False):
             process = subprocess.Popen([sys.executable, '-X', 'utf8', str(APP / 'server.py'), '--repo', repo, '--no-browser'],
                                        cwd=APP, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                        close_fds=True, **platform.child_options())
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + STARTUP_TIMEOUT
         while time.monotonic() < deadline:
             try:
                 result = status(common, check_legacy=False)
@@ -51,6 +55,35 @@ def launch(repo, common, start=False):
                 raise RuntimeError('工作台启动未完成，请检查本机私有日志：' + str(log_path))
             time.sleep(0.1)
         raise RuntimeError('工作台启动尚未确认，请稍后查询状态；不会再次启动。日志：' + str(log_path))
+
+
+class ProjectLaunches:
+    """Track launches while the HTTP server continues serving the current project."""
+
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(thread_name_prefix='project-launch')
+        self.pending = {}
+
+    def connect(self, repo, common, start):
+        job = self.pending.get(common)
+        if job:
+            if not job.done():
+                return {'status': 'starting'}
+            del self.pending[common]
+            try:
+                return job.result()
+            except LockBusy:
+                # A second launcher may have won the lock after the check below.
+                pass
+        if directory() and lock_held(common, START_LOCK):
+            return {'status': 'starting'}
+        if not start:
+            return launch(repo, common)
+        self.pending[common] = self.executor.submit(launch, repo, common, True)
+        return {'status': 'starting'}
+
+    def close(self):
+        self.executor.shutdown(wait=True, cancel_futures=True)
 
 
 def main():
