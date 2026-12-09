@@ -2,7 +2,7 @@
 
 本地 Git 开发工作台，在一个窗口中管理多个项目、分支和 worktree，完成差异审查、合并、提交与推送。
 
-当前页面 `2026.12.07.3`，Windows 安装程序文件版本 `2026.12.1.26`。下方截图来自上一版 Windows 桌面应用连接 Branch Desk 自身的仓库。完整变更与验收见[开发与历史记录](docs/development-notes.md#202612073)。
+当前页面 `2026.12.09.1`，Windows 安装程序文件版本 `2026.12.9.1`。下方截图来自上一版 Windows 桌面应用连接 Branch Desk 自身的仓库。完整变更与验收见[开发与历史记录](docs/development-notes.md#202612091)。
 
 ![Branch Desk：真实项目的分支侧栏与批量合并菜单](docs/screenshots/windows-branch-overview.png)
 
@@ -20,11 +20,11 @@
 
 需要 **Windows 10/11 x64**、[Git for Windows](https://gitforwindows.org/) 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 
-1. 运行维护者提供的 `Branch-Desk-Windows-x64-Setup.exe`。默认按当前用户安装，Python 和 .NET 随包提供。
+1. 从 [GitHub Releases](https://github.com/Morningstar1217/branch-desk/releases/latest) 下载 Windows x64 安装包并运行。默认按当前用户安装，Python 和 .NET 随包提供。
 2. 从桌面或开始菜单打开 **Branch Desk**。
 3. 点击“添加项目”，选择已克隆到本机的 Git 仓库。已登记的项目可直接选择，再点“打开工作台”。
 
-如未取得安装包，也可从源码运行。Windows 发行文件和验证范围见[Windows 发布验证说明](docs/发布验证说明.md#页面-202612073)。
+如未取得安装包，也可从源码运行。Windows 发行文件和验证范围见[Windows 发布验证说明](docs/发布验证说明.md#windows-20261291)。
 
 ### 从源码运行
 
@@ -56,8 +56,8 @@ macOS / Linux 可将 `python` 换为 `python3`。
 | --- | --- |
 | 找不到 Git，或项目无法添加 | 安装 Git for Windows，重启应用，选择含 Git 历史的仓库。直接解压的源码 ZIP 没有 Git 历史，不能替代 Git 克隆。 |
 | 提示缺少 WebView2 | 安装 WebView2 Runtime 后重新打开应用。 |
-| 重启当前项目或重新连接 | 先完成当前操作、保存编辑，再用“项目设置 → 重启当前工作台”；Windows 也可用“窗口 → 选择项目 / 重新连接”。 |
-| 关窗后后台仍在运行 | 这是预期行为。Windows 可用“窗口 → 关闭空闲工作台后台…”；业务服务需单独停止。 |
+| 重启当前项目或重新连接 | 先完成当前操作、保存编辑，再用“项目设置 → 重启当前工作台”。若需返回 Windows 启动页，请退出工作台窗口并重新打开 Branch Desk。 |
+| 关窗后后台仍在运行 | 这是预期行为。Windows 可在启动页点击“关闭空闲后台”。业务服务需单独停止。 |
 | Codex、DeepSeek Harness、飞书或开发服务不可用 | 检查对应工具、登录状态和项目配置；这些功能需要单独配置。 |
 
 Windows 配置与日志位于 `%LOCALAPPDATA%\Branch Desk`。可[提交 Issue](https://github.com/Morningstar1217/branch-desk/issues)并附上版本、操作步骤和已脱敏的错误信息；请勿分享包含会话凭证的 URL。

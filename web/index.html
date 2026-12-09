@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="branch-desk-build" content="2026.12.07.3"><title>Branch Desk</title><link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg"><link rel="stylesheet" href="/style.css"><script defer src="/vendor/vue.global.prod.js"></script><script defer src="/schedule.js"></script><script defer src="/batch.js"></script><script defer src="/app.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="branch-desk-build" content="2026.12.09.1"><title>Branch Desk</title><link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg"><link rel="stylesheet" href="/style.css"><script defer src="/vendor/vue.global.prod.js"></script><script defer src="/schedule.js"></script><script defer src="/batch.js"></script><script defer src="/app.js"></script></head>
 <body><div id="app" v-cloak>
   <div ref="messageElement" popover="manual" class="worktree-message" :class="messageType==='error' ? 'danger' : 'success'" :role="messageType==='error' ? 'alert' : 'status'" aria-atomic="true">{{ message }}</div>
   <dialog ref="confirmationDialog" class="batch-dialog action-confirm-dialog" aria-labelledby="action-confirm-heading" aria-describedby="action-confirm-message" @cancel.prevent="finishConfirmation()" @close="!confirmationDialog.open && finishConfirmation()">
