@@ -11,6 +11,68 @@ import sys
 IS_WINDOWS = sys.platform == 'win32'
 
 
+def _dsh_app_candidates():
+    home = Path.home()
+    bases = [
+        Path('/Applications/DeepSeek Harness.app'),
+        home / 'Applications' / 'DeepSeek Harness.app',
+    ]
+    if IS_WINDOWS:
+        local_app = os.environ.get('LOCALAPPDATA')
+        if local_app:
+            bases.append(Path(local_app) / 'Programs' / 'DeepSeek Harness')
+    candidates = []
+    for base in bases:
+        if IS_WINDOWS:
+            cli_cmd = base / 'resources' / 'runtime' / 'cli' / 'bin' / 'dsh.cmd'
+            if cli_cmd.is_file():
+                candidates.append([str(cli_cmd)])
+        else:
+            cli_bin = base / 'Contents' / 'Resources' / 'runtime' / 'cli' / 'bin' / 'dsh'
+            if cli_bin.is_file() and os.access(cli_bin, os.X_OK):
+                candidates.append([str(cli_bin)])
+            desktop_bin = base / 'Contents' / 'MacOS' / 'DeepSeek Harness'
+            bin_js = base / 'Contents' / 'Resources' / 'app.asar' / 'dsh' / 'node_modules' / '@deepseek-ai' / 'dsh' / 'lib' / 'bin.js'
+            if desktop_bin.is_file() and os.access(desktop_bin, os.X_OK) and bin_js.is_file():
+                candidates.append([str(desktop_bin), str(bin_js)])
+    return candidates
+
+
+def resolve_agent_executable(tool='codex'):
+    """Return command prefix list for the configured agent CLI ('codex' or 'dsh')."""
+    if tool == 'codex':
+        executable = shutil.which('codex')
+        if not executable:
+            raise ValueError('未找到 Codex CLI，请先安装并登录。')
+        return [executable]
+    if tool == 'dsh':
+        executable = shutil.which('dsh')
+        if executable:
+            return [executable]
+        for candidate in _dsh_app_candidates():
+            return candidate
+        raise ValueError('未找到 DeepSeek Harness (dsh) CLI，请先安装或配置 PATH。')
+    raise ValueError(f'不支持的开发工具：{tool}')
+
+
+def agent_child_env(tool='codex', base=None, executable=None):
+    env = dict(os.environ if base is None else base)
+    if tool == 'dsh':
+        cmd = executable or resolve_agent_executable('dsh')
+        if len(cmd) >= 2 and cmd[1].endswith('bin.js'):
+            env['ELECTRON_RUN_AS_NODE'] = '1'
+            env.setdefault('DSH_DESKTOP_NODE_EXECUTABLE', cmd[0])
+    return env
+
+
+def open_desktop_url(url):
+    if IS_WINDOWS:
+        os.startfile(url)
+        return
+    subprocess.run(['/usr/bin/open', url], check=True, timeout=10,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def local_skill(name):
     """Find a readable local skill independently of the target worktree."""
     home = Path.home()

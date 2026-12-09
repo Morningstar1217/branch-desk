@@ -17,6 +17,33 @@ ROOT = platform.user_root()
 FILE = ROOT / 'projects.json'
 LOCK = threading.RLock()
 GIT = '/usr/bin/git' if Path('/usr/bin/git').is_file() else 'git'
+AGENT_TOOLS = ('codex', 'dsh')
+AGENT_TOOL_SCENES = ('conversation', 'development', 'conflict')
+DEFAULT_AGENT_TOOLS = {scene: 'codex' for scene in AGENT_TOOL_SCENES}
+
+
+def validate_agent_tools(value):
+    if not isinstance(value, dict):
+        raise ValueError('开发工具配置格式无效。')
+    allowed_keys = set(AGENT_TOOL_SCENES)
+    if not set(value).issubset(allowed_keys):
+        raise ValueError('开发工具配置包含未知场景。')
+    normalized = dict(DEFAULT_AGENT_TOOLS)
+    for scene, tool in value.items():
+        if not isinstance(tool, str) or tool not in AGENT_TOOLS:
+            raise ValueError(f'场景「{scene}」的开发工具无效，仅支持 codex 或 dsh。')
+        normalized[scene] = tool
+    return normalized
+
+
+def normalize_agent_tools(value):
+    normalized = dict(DEFAULT_AGENT_TOOLS)
+    if isinstance(value, dict):
+        for scene in AGENT_TOOL_SCENES:
+            tool = value.get(scene)
+            if isinstance(tool, str) and tool in AGENT_TOOLS:
+                normalized[scene] = tool
+    return normalized
 
 
 def repository(path):
@@ -195,6 +222,8 @@ class ProjectRegistry:
                 entry['service'] = values['service']
             if 'feishu' in values:
                 entry['feishu'] = values['feishu']
+            if 'agent_tools' in values:
+                entry['agent_tools'] = validate_agent_tools(values['agent_tools'])
             if values.get('default') is True:
                 data['default_id'] = identifier
             _write(data)
@@ -230,6 +259,12 @@ class ProjectRegistry:
             data = _read()
             entry = data['projects'].get(identifier, {})
         return identifier, entry
+
+    def agent_tools(self, common=None):
+        if common is None:
+            return dict(DEFAULT_AGENT_TOOLS)
+        _, entry = self.current(common)
+        return normalize_agent_tools(entry.get('agent_tools'))
 
 
 def history_file(application):

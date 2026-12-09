@@ -41,6 +41,7 @@ function fixture() {
       if (f.failBind) throw Error('关联保存失败');
       return { items: { 1: { branch_ref: 'refs/heads/task' } }, warning: '' };
     }
+    if (route === 'schedule/preview') return { plan: 'save' };
     if (route === 'schedule/save') {
       if (f.failSave) throw Error('保存结果未确认');
       return { message: '已保存，并从飞书重新读取核验。' };
@@ -122,12 +123,12 @@ function fixture() {
     assert.equal(f.app.message.value, ''); assert.equal(f.element.open, false);
     f.failBind = false;
     f.schedule.editor.value = { work_item_id: '1', node_id: 'front', user: { key: 'me' }, before: {} };
-    f.schedule.plan.value = { plan: 'save' }; f.failSave = true;
+    f.failSave = true;
     await f.schedule.save(); await f.vue.nextTick();
     assert.match(f.app.message.value, /保存结果未确认/);
     assert.equal(f.app.messageType.value, 'error');
     assert(f.schedule.editor.value);
-    f.failSave = false; f.failList = true; f.schedule.plan.value = { plan: 'save-again' };
+    f.failSave = false; f.failList = true;
     await f.schedule.save(); await f.vue.nextTick();
     assert.match(f.app.message.value, /保存已回读核验，但列表刷新失败/);
     assert.equal(f.app.messageType.value, 'error');

@@ -40,7 +40,8 @@ class DevelopmentTests(unittest.TestCase):
         self.repo_path = self.root / '中文 #& 项目'; self.repo_path.mkdir()
         self.skill = self.root / '.agents/skills/lark-requirement-frontend-dev/SKILL.md'
         self.skill.parent.mkdir(parents=True);self.skill.write_text('# fixture')
-        self.executable = self.root / 'fake-codex';self.executable.write_text('#!'+sys.executable+'\n'+FAKE);self.executable.chmod(0o700)
+        self.executable = self.root / 'fake-codex.py'
+        self.executable.write_text(FAKE, encoding='utf-8')
         self.capture = self.root / 'capture.json'
         self.requirement_tree = self.repo_path / '.aidp/worktrees/M-123-title'
         self.requirement_tree.mkdir(parents=True)
@@ -57,6 +58,7 @@ class DevelopmentTests(unittest.TestCase):
         self.addCleanup(self.close)
         for p in [patch('development.Path.home',return_value=self.root),
                   patch('development.shutil.which',return_value=str(self.executable)),
+                  patch('development.platform.windows_command', side_effect=lambda args: [sys.executable, '-X', 'utf8', *args]),
                   patch.dict(os.environ,DEV_CAPTURE=str(self.capture),DEV_MODE='success')]:
             p.start();self.addCleanup(p.stop)
         opener=patch('development.open_codex');self.opener=opener.start();self.addCleanup(opener.stop)
@@ -94,11 +96,11 @@ class DevelopmentTests(unittest.TestCase):
         self.assertIn('唯一目录：' + str(self.requirement_tree), captured['prompt'])
         self.assertIn('"refs/remotes/origin/master": "remote-base-sha"', captured['prompt'])
         self.repo.resolver.guard.assert_called_once_with(str(self.requirement_tree))
-        self.assertIn('不修改业务代码',captured['prompt']);self.assertIn('确认计划后继续开发',captured['prompt'])
+        self.assertIn('不修改业务代码',captured['prompt']);self.assertIn('确认计划后再继续开发',captured['prompt'])
         self.assertIn('桌面续聊须按其实际权限状态判断', captured['prompt'])
         self.assertNotIn('本会话已使用完全访问执行环境', captured['prompt'])
-        self.assertIn('不使用浏览器插件或浏览器控制工具获取信息',captured['prompt'])
-        self.assertIn('不操作浏览器',captured['prompt'])
+        self.assertIn('优先读取原型源码',captured['prompt'])
+        self.assertIn('服务启停、浏览器、外部写入、提交推送仍按用户授权边界执行',captured['prompt'])
         self.assertIn('mcp_servers.cua_repl={enabled=false,command="false"}',captured['args'])
         self.assertIn('mcp_servers.chrome-devtools={enabled=false,command="false"}',captured['args'])
         self.assertNotIn('browser_transport',self.launcher.jobs['123'])

@@ -57,7 +57,7 @@ class BatchMerger:
             for failure in self.recoveries.values():
                 repair = self.repo.resolver.status(failure['path'])
                 if repair and repair.get('kind') == 'repair' and repair['status'] == 'running':
-                    raise ValueError('Codex 正在修复本次失败，请等待结束后检查。')
+                    raise ValueError('自动修复仍在进行，请等待结束后检查。')
 
     def _targets(self, refs):
         branches = {b['ref']: b for b in self.repo.branches() if b['ref']}
@@ -230,7 +230,7 @@ class BatchMerger:
 
     def _ready_to_commit(self, row, result, *, parallel=False):
         if result['kind'] == 'conflicts':
-            self._update(row, summary='Codex 正在解决冲突…')
+            self._update(row, summary='正在自动解决冲突…')
             resolution = self._wait_resolution(row, drain=parallel)
             if not resolution or resolution['status'] != 'succeeded':
                 raise ValueError((resolution or {}).get('summary') or '冲突处理未完成，现场已保留。')

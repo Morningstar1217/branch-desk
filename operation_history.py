@@ -9,11 +9,9 @@ import sqlite3
 import threading
 import time
 
+from agent_tools import chat_url as thread_url
+
 LEGACY_SPACE_ID = '62983005bc43adc6923d707d'
-
-
-def thread_url(value):
-    return value if isinstance(value, str) and re.fullmatch(r'codex://threads/[A-Za-z0-9_-]{1,128}', value) else ''
 
 
 def failure_detail(message):

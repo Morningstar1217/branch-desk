@@ -14,6 +14,8 @@ import threading
 import time
 from urllib.parse import quote
 
+from agent_tools import DshRun, dsh_command, cli_events, open_dsh
+
 RENAME_TIMEOUT = 15
 
 
@@ -90,8 +92,9 @@ def open_codex(url):
 
 
 class ConflictResolver:
-    def __init__(self, git):
+    def __init__(self, git, agent_tool=lambda: "codex"):
         self.git = git
+        self.agent_tool = agent_tool
         self.jobs = {}
         self.lock = threading.RLock()
         self.rerere_lock = threading.Lock()
@@ -104,9 +107,11 @@ class ConflictResolver:
 
     def guard(self, path=None):
         with self.lock:
-            if self.stopping or any(j["public"]["status"] == "running"
-                                    for target, j in self.jobs.items() if path is None or target == path):
-                raise ValueError("Codex 任务正在运行，请等待完成后再合并或刷新远端引用。")
+            running = next((job["public"] for target, job in self.jobs.items()
+                            if (path is None or target == path) and job["public"]["status"] == "running"), None)
+            if self.stopping or running:
+                name = 'DSH' if running and running.get('tool') == 'dsh' else 'Codex'
+                raise ValueError(f"{name} 任务正在运行，请等待完成后再合并或刷新远端引用。")
 
     def forget(self, path, *, parallel=False):
         with self.lock:
@@ -186,7 +191,9 @@ class ConflictResolver:
     def start_repair(self, path, state, failure, *, open_on_finish=True):
         with self.lock:
             self.guard()
-            public = dict(kind="repair", status="running", summary="正在启动 Codex 修复本次失败…",
+            tool = self.agent_tool()
+            name = 'DSH' if tool == 'dsh' else 'Codex'
+            public = dict(kind="repair", tool=tool, status="running", summary=f"正在启动 {name} 修复本次失败…",
                           url="", warning="", logs="", files=[])
             job = dict(public=public, process=None, worker=None, open_on_finish=open_on_finish)
             self.jobs[path] = job
@@ -194,7 +201,7 @@ class ConflictResolver:
                 if (not state["branch"] or state["operations"] != ["MERGE_HEAD"] or
                         state.get("path") != path or state.get("upstream_ok") is False):
                     raise ValueError("只有已检出分支保留现场的待提交合并可以交给 Codex 修复。")
-                executable = shutil.which("codex")
+                executable = platform.resolve_agent_executable(tool) if tool == 'dsh' else shutil.which("codex")
                 if not executable:
                     raise ValueError("未找到 Codex CLI，请先安装并登录；本次失败现场已保留。")
                 identity = self.identity(path)
@@ -215,7 +222,7 @@ class ConflictResolver:
                 if not files:
                     raise ValueError("没有可编辑的本次合并文件；请检查提交说明或环境，不修改 hooks 绕过校验。")
                 protected = self.repair_protected(path, files)
-                directory = Path(tempfile.mkdtemp(prefix="worktree-merge-repair-"))
+                directory = Path(tempfile.mkdtemp(prefix="worktree-merge-repair-")).resolve()
                 public.update(logs=str(directory), files=sorted(files))
                 (directory / "index-before.txt").write_text(self.git(path, "ls-files", "--stage", "-z")[1])
                 context = dict(path=path, branch=state["branch"], head=state["head"],
@@ -234,10 +241,12 @@ class ConflictResolver:
     def start(self, path, state, on_update=None, update=None, *, parallel=False, check_refs=None):
         with self.lock:
             self.guard(path if parallel else None)
-            public = dict(status="running", summary="正在启动 Codex 处理本次冲突…", url="", warning="", logs="",
+            tool = self.agent_tool()
+            name = 'DSH' if tool == 'dsh' else 'Codex'
+            public = dict(status="running", tool=tool, summary=f"正在启动 {name} 处理本次冲突…", url="", warning="", logs="",
                           reused=state.get('reused', 0))
             if update:
-                public.update(kind='update', summary='正在启动 Codex 检查分叉更新…')
+                public.update(kind='update', summary=f'正在启动 {name} 检查分叉更新…')
             job = dict(public=public, process=None, worker=None, on_update=on_update,
                        open_on_finish=not parallel, check_refs=check_refs)
             self.jobs[path] = job
@@ -247,10 +256,10 @@ class ConflictResolver:
                 if update and (state['branch'] == 'master' or state['operations'] != ['MERGE_HEAD'] or
                                update['ref'] != 'refs/remotes/origin/' + state['branch']):
                     raise ValueError('分叉更新的目标或同名来源不符，请检查当前合并状态。')
-                executable = shutil.which("codex")
+                executable = platform.resolve_agent_executable(tool) if tool == 'dsh' else shutil.which("codex")
                 if not executable:
                     raise ValueError("未找到 Codex CLI，请先安装并登录；冲突文件已保留。")
-                directory = Path(tempfile.mkdtemp(prefix="worktree-merge-codex-"))
+                directory = Path(tempfile.mkdtemp(prefix="worktree-merge-codex-")).resolve()
                 files = frozenset(state["conflicts"])
                 identity = self.identity(path)
                 if identity[1].strip() != state["branch"] or identity[2].strip() != state["head"]:
@@ -303,6 +312,8 @@ class ConflictResolver:
         timer = None
         proc = None
         public = job["public"]
+        dsh = DshRun(path) if public.get("tool") == "dsh" else None
+        name = "DSH" if dsh else "Codex"
         repair = public.get("kind") == "repair"
         update = public.get('kind') == 'update'
         review = update and not files
@@ -384,47 +395,60 @@ conflicts 中的已有测试源码（包括 .cjs）可沿用本轮冲突授权�
             prompt += ("只为工作台同步机器状态：结束前在以下指定文件写入 JSON（此文件是本轮额外允许写入的唯一状态文件）：\n" +
                        str(directory / "result.json") + '\n结构示例 {"status":"resolved","summary":"简短中文结论"}，' +
                        "status 只能取 resolved 或 blocked；summary 不写整份报告。状态文件缺失或无效时工具不会自动暂存。\n")
-            prompt += ("本轮聊天标题由工作台在 CLI 完全退出后通过 App Server 统一设置。"
-                       "本轮跳过个人约定、AGENTS.md 或 skill 中要求立即或结束前改名的步骤，"
-                       "不要调用聊天重命名工具或命令；这项时序约定以本轮指令为准。\n")
+            if not dsh:
+                prompt += ("本轮聊天标题由工作台在 CLI 完全退出后通过 App Server 统一设置。"
+                           "本轮跳过个人约定、AGENTS.md 或 skill 中要求立即或结束前改名的步骤，"
+                           "不要调用聊天重命名工具或命令；这项时序约定以本轮指令为准。\n")
             (directory / "prompt.txt").write_text(prompt)
             args = [executable, "--no-daemon", "-a", "never", "exec", "--sandbox", "workspace-write",
                     "-C", path, "--add-dir", str(directory), "--json",
                     "--output-last-message", str(directory / "report.md"), "-"]
+            if dsh:
+                args = dsh_command(executable, directory)
+                env = platform.agent_child_env('dsh', executable=executable)
+            else:
+                args, env = platform.windows_command(args), None
             completed = False
+            summary = (f'{name} 正在检查分叉更新…' if update else
+                       f'{name} 正在修复本次失败…' if repair else f'{name} 正在处理冲突…')
             with (directory / "stderr.log").open("w") as error_log, (directory / "events.jsonl").open("w") as event_log:
                 with self.lock:
                     if self.stopping:
                         raise ValueError("工具正在关闭，未启动冲突处理。")
                     if (repair or update) and (self.identity(path) != identity or fingerprint(path, files) != protected):
-                        raise ValueError("修复启动前现场已变化，未调用 Codex；请重新检查。")
-                    proc = subprocess.Popen(platform.windows_command(args), cwd=path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=error_log, text=True, encoding="utf-8", errors="replace", **platform.child_options())
+                        raise ValueError(f"修复启动前现场已变化，未调用 {name}；请重新检查。")
+                    proc = subprocess.Popen(args, cwd=path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=error_log, text=True, encoding="utf-8", errors="replace", env=env, **platform.child_options())
                     job["process"] = proc
                 timer = threading.Timer(1800, self._stop_process, args=(job,))
                 timer.daemon = True
                 timer.start()
                 proc.stdin.write(prompt)
                 proc.stdin.close()
-                for line in proc.stdout:
-                    event_log.write(line)
-                    event_log.flush()
-                    event = json.loads(line)
+                for event in cli_events(proc.stdout, event_log):
+                    if dsh:
+                        url = dsh.event(event)
+                        if url:
+                            with self.lock:
+                                public.update(url=url, summary=summary)
+                                self.report(job)
+                        continue
                     if event.get("type") == "thread.started":
                         thread_id = event.get("thread_id", "")
                         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", thread_id):
                             raise ValueError("Codex 返回的会话标识无效。")
                         with self.lock:
                             public.update(url="codex://threads/" + quote(thread_id, safe=""),
-                                          summary='Codex 正在检查分叉更新…' if update else
-                                          "Codex 正在修复本次失败…" if repair else "Codex 正在处理冲突…")
+                                          summary=summary)
                             self.report(job)
                     if event.get("type") == "turn.completed":
                         completed = True
                     if event.get("type") in ("turn.failed", "error"):
                         raise ValueError("Codex 执行失败，请在对应会话或日志中查看原因。")
-                if proc.wait() != 0 or not completed or not public["url"]:
-                    raise ValueError("Codex 未正常完成，现场已保留；请查看对应会话或日志。")
+                if proc.wait() != 0 or not (dsh.report if dsh else completed) or not public["url"]:
+                    raise ValueError(f"{name} 未正常完成，现场已保留；请查看对应会话或日志。")
+                if dsh:
+                    dsh.save_report(directory / 'report.md')
             try:
                 result = json.loads((directory / "result.json").read_text())
                 report = (directory / "report.md").read_text().strip()
@@ -439,9 +463,9 @@ conflicts 中的已有测试源码（包括 .cjs）可沿用本轮冲突授权�
                 else:
                     raise ValueError
             except (OSError, ValueError):
-                raise ValueError("Codex 未返回有效的状态文件或中文报告，现场已保留，未自动暂存；请查看对应会话。") from None
+                raise ValueError(f"{name} 未返回有效的状态文件或中文报告，现场已保留，未自动暂存；请查看对应会话。") from None
             if result.get("status") != "resolved":
-                raise ValueError(result.get("summary") or ("Codex 尚未完成故障修复。" if repair else "Codex 尚未解决冲突。"))
+                raise ValueError(result.get("summary") or (f"{name} 尚未完成故障修复。" if repair else f"{name} 尚未解决冲突。"))
             if self.stopping or self.identity(path) != identity:
                 raise ValueError("分支、HEAD 或合并状态已变化，修复结果待人工检查，未自动回退。" if repair else
                                  "分支、HEAD 或合并状态已变化，已停止自动暂存。")
@@ -458,10 +482,10 @@ conflicts 中的已有测试源码（包括 .cjs）可沿用本轮冲突授权�
             paths = [":(top,literal)" + f for f in sorted(files)]
             self.git(path, "diff", "--check", "--", *paths)
             if repair:
-                outcome = dict(status="succeeded", summary="Codex 修复任务已结束，待检查并确认暂存；未自动提交或继续。" + result.get("summary", ""))
+                outcome = dict(status="succeeded", summary=f"{name} 修复任务已结束，待检查并确认暂存；未自动提交或继续。" + result.get("summary", ""))
             elif review:
                 self.git(path, 'diff', '--cached', '--check')
-                outcome = dict(status='succeeded', summary='分叉更新已通过 Codex 检查，等待审查与提交。' + result['summary'])
+                outcome = dict(status='succeeded', summary=f'分叉更新已通过 {name} 检查，等待审查与提交。' + result['summary'])
             else:
                 self.git(path, "add", "-A", "--", *paths)
                 if self.git(path, "ls-files", "-u", "-z")[1] or fingerprint(path, files) != protected:
@@ -494,18 +518,19 @@ conflicts 中的已有测试源码（包括 .cjs）可沿用本轮冲突授权�
                 public.update(outcome)
                 self.report(job)
                 if public["url"] and not self.stopping:
-                    try:
-                        rename_codex(executable, thread_id, context["branch"], path, directory)
-                    except Exception as exc:
-                        public["warning"] = " ".join(filter(None, (public["warning"],
-                            "聊天标题设置失败，请查看任务日志；可在桌面会话中手动修改。")))
+                    if not dsh:
                         try:
-                            (directory / "rename-error.txt").write_text(str(exc), encoding="utf-8")
-                        except OSError:
-                            pass
+                            rename_codex(executable, thread_id, context["branch"], path, directory)
+                        except Exception as exc:
+                            public["warning"] = " ".join(filter(None, (public["warning"],
+                                "聊天标题设置失败，请查看任务日志；可在桌面会话中手动修改。")))
+                            try:
+                                (directory / "rename-error.txt").write_text(str(exc), encoding="utf-8")
+                            except OSError:
+                                pass
                     if job.get("open_on_finish", True):
                         try:
-                            open_codex(public["url"])
+                            open_dsh() if dsh else open_codex(public["url"])
                         except (OSError, subprocess.SubprocessError):
                             public["warning"] = " ".join(filter(None, (public["warning"],
                                 "未能自动打开桌面会话，可点击下方链接打开。")))

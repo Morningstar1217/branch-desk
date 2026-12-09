@@ -2,7 +2,7 @@
 window.BatchDialog = (() => {
   const { ref, computed, watch, nextTick, onMounted, onUnmounted } = Vue;
   return {
-    props: ['api', 'confirmAction', 'showMessage', 'overview', 'disabled', 'selectedPath', 'prepareMerge', 'reviewUpdate'],
+    props: ['api', 'confirmAction', 'showMessage', 'overview', 'disabled', 'selectedPath', 'prepareMerge', 'reviewUpdate', 'agentName'],
     emits: ['locked', 'changed'],
     setup(props, { emit }) {
       const modal = ref(null), body = ref(null), mode = ref('all-in'), sources = ref([]), targets = ref([]);
@@ -35,6 +35,8 @@ window.BatchDialog = (() => {
       const ready = computed(() => sources.value.length && targets.value.length && sources.value.length <= 30 && targets.value.length <= 30);
       const step = computed(() => screen.value === 'job' ? resumePreview.value ? '确认修复并继续' : pushPreview.value ? '确认推送' : '执行结果' : preview.value ? '预览确认' : '选择与排序');
       const label = value => value.replace(/^refs\/(heads|remotes)\//, '');
+      const selectedAgent = computed(() => props.agentName || 'Codex');
+      const jobAgent = job => job?.tool === 'dsh' || job?.url?.startsWith('dsh://') ? 'DSH' : 'Codex';
       const statusLabel = value => ({ pending: '未执行', running: '执行中', succeeded: '已完成', skipped: '已包含', failed: '失败', stopped: '已停止' })[value] || value;
       function readCombinations() {
         combinationRoot = props.overview.root; combinations.value = []; combinationNotice.value = ''; combinationWarning.value = '';
@@ -220,10 +222,10 @@ window.BatchDialog = (() => {
         loading.value = true; error.value = ''; resumePreview.value = null;
         rowAction.value = { index, label: '等待确认修复…' };
         try {
-          if (!await props.confirmAction({ title: '使用 Codex 修复失败项', confirmLabel: '开始修复',
+          if (!await props.confirmAction({ title: '使用 ' + selectedAgent.value + ' 修复失败项', confirmLabel: '开始修复',
             message: '将在 ' + target + ' 的现有工作区中分析失败原因，仅修复本次问题相关代码；不提交、不推送。已完成项和当前合并现场会保留，修复后仍需检查差异并确认继续。' })) { rowAction.value = null; return; }
           if (running.value || props.disabled || job.value?.id !== id || !recoverable(index)) { rowAction.value = null; return; }
-          rowAction.value = { index, label: '正在启动 Codex 修复…' };
+          rowAction.value = { index, label: '正在启动 ' + selectedAgent.value + ' 修复…' };
           setJob(await props.api('batch/repair', { id, index }));
           await poll();
         } catch (e) { error.value = e.message; await poll(); }
@@ -290,7 +292,7 @@ window.BatchDialog = (() => {
       onUnmounted(() => { stopped = true; clearTimeout(timer); });
       return { modal, body, step, mode, sources, targets, sourceSearch, targetSearch, preview, pushPreview, resumePreview, includeAdditional, job, screen, loading, error, rowAction,
         combinations, combinationName, combinationNotice, combinationWarning, saveCombination, applyCombination, removeCombination,
-        running, queueRunning, title, parallelism, sourceOptions, targetOptions, targetRefsToAdd, ready, label, statusLabel, toggle, selectAllTargets, move, open, reselectBranches, generate, backToEdit, start, cancel, repair, reviewTarget, previewResume, resume, previewPush, push, showJob, poll };
+        running, queueRunning, title, parallelism, sourceOptions, targetOptions, targetRefsToAdd, ready, label, statusLabel, jobAgent, selectedAgent, toggle, selectAllTargets, move, open, reselectBranches, generate, backToEdit, start, cancel, repair, reviewTarget, previewResume, resume, previewPush, push, showJob, poll };
     },
     template: `
       <dialog ref="modal" class="batch-dialog batch-workflow" aria-labelledby="batch-title">
@@ -350,10 +352,10 @@ window.BatchDialog = (() => {
             <section v-else-if="pushPreview" class="batch-push-review"><h3>确认批量推送</h3><p class="hint">{{ pushPreview.parallelism > 1 ? '最多同时推送 ' + pushPreview.parallelism + ' 个同名目标，空出位置就启动下一项。' : '仅推送本次合并的目标分支，按下列顺序执行。' }} 保留 pre-push hooks，仅允许快进推送。失败或结果不确定时停止启动新项，已发起项分别回读结果。</p><ol class="batch-results"><li v-for="r in pushPreview.rows" :key="r.branch"><strong>{{ r.branch }} → {{ r.remote }}/{{ r.branch }}</strong><p class="hint wrap">{{ r.url }} · {{ r.ref }} · {{ r.head.slice(0,10) }}</p><p>{{ r.unchanged ? '远端已一致，将跳过' : r.first ? '首次创建同名远端并设置跟踪' : '仅快进推送' }} · {{ r.count }} 个待推送提交</p><details v-if="r.count"><summary>查看待推送提交</summary><pre class="diff" tabindex="0">{{ r.commits }}</pre></details></li></ol></section>
             <template v-else>
               <div class="notice" :class="job.status==='succeeded' ? 'success' : job.status==='failed' ? 'danger' : 'warning'" role="status">{{ job.push ? '本轮批量合并已完成；推送状态以下方结果为准。' : job.summary }}</div>
-              <ol class="batch-results"><li v-for="(r,index) in job.rows" :key="index" :data-status="r.status"><div class="preview-heading"><strong>{{ label(r.source) }} → {{ r.target }}</strong><span class="badge">{{ statusLabel(r.status) }}</span></div><p class="batch-result-summary"><span v-if="r.resolution?.status==='failed'" class="hint">上次自动处理结果：</span>{{ r.summary }}</p><p v-if="r.commit" class="hint">本地合并提交：{{ r.commit.slice(0,10) }} · 推送状态以下方结果为准</p><p v-if="r.path" class="hint wrap batch-result-path">{{ r.path }}</p><p v-if="r.resolution?.url && r.resolution.status!=='running'"><a :href="r.resolution.url">在 Codex 中查看冲突处理 ↗</a></p>
+              <ol class="batch-results"><li v-for="(r,index) in job.rows" :key="index" :data-status="r.status"><div class="preview-heading"><strong>{{ label(r.source) }} → {{ r.target }}</strong><span class="badge">{{ statusLabel(r.status) }}</span></div><p class="batch-result-summary"><span v-if="r.resolution?.status==='failed'" class="hint">上次自动处理结果：</span>{{ r.summary }}</p><p v-if="r.commit" class="hint">本地合并提交：{{ r.commit.slice(0,10) }} · 推送状态以下方结果为准</p><p v-if="r.path" class="hint wrap batch-result-path">{{ r.path }}</p><p v-if="r.resolution?.url && r.resolution.status!=='running'"><a :href="r.resolution.url">在 {{ jobAgent(r.resolution) }} 中查看冲突处理 ↗</a></p>
                 <div v-if="r.update && r.path" class="page-actions"><button class="primary" @click="reviewTarget(index)" :disabled="loading">检查更新结果</button></div>
-                <template v-if="r.repair"><p class="notice" :class="r.repair.status==='failed' ? 'danger' : r.repair.status==='succeeded' ? 'success' : 'warning'" role="status">{{ r.repair.summary }}</p><p v-if="r.repair.warning" class="notice warning">{{ r.repair.warning }}</p><p v-if="r.repair.status==='running'" class="hint">Codex 正在修复；进程退出后可打开会话，检查修复结果再继续。</p><p v-else-if="r.repair.url"><a :href="r.repair.url">在 Codex 中查看本次修复 ↗</a></p></template>
-                <div v-if="['failed','stopped'].includes(job.status) && ['failed','stopped'].includes(r.status) && r.recoverable" class="page-actions"><button @click="repair(index)" :disabled="loading || running || disabled">{{ r.repair ? '再次使用 Codex 修复' : '使用 Codex 修复' }}</button><button class="primary" @click="previewResume(index)" :disabled="loading || running || disabled">检查修复并继续</button></div>
+                <template v-if="r.repair"><p class="notice" :class="r.repair.status==='failed' ? 'danger' : r.repair.status==='succeeded' ? 'success' : 'warning'" role="status">{{ r.repair.summary }}</p><p v-if="r.repair.warning" class="notice warning">{{ r.repair.warning }}</p><p v-if="r.repair.status==='running'" class="hint">{{ jobAgent(r.repair) }} 正在修复；进程退出后可打开会话，检查修复结果再继续。</p><p v-else-if="r.repair.url"><a :href="r.repair.url">在 {{ jobAgent(r.repair) }} 中查看本次修复 ↗</a></p></template>
+                <div v-if="['failed','stopped'].includes(job.status) && ['failed','stopped'].includes(r.status) && r.recoverable" class="page-actions"><button @click="repair(index)" :disabled="loading || running || disabled">{{ r.repair ? '再次使用' : '使用' }} {{ selectedAgent }} 修复</button><button class="primary" @click="previewResume(index)" :disabled="loading || running || disabled">检查修复并继续</button></div>
                 <template v-if="rowAction?.index===index"><p v-if="loading" class="loading batch-action-feedback" role="status">{{ rowAction.label }}</p><div v-if="error" class="notice danger batch-action-feedback" role="alert">{{ error }}</div><p v-if="error.includes('修复范围外')" class="hint">请保留现有改动，关闭弹窗后选择此分支，使用“检查并提交”重新审查当前暂存内容；处理完当前项后，再重新预览剩余分支。</p></template>
               </li></ol>
               <section v-if="job.push"><h3>批量推送结果</h3><div class="notice" :class="job.push.status==='succeeded' ? 'success' : job.push.status==='failed' ? 'danger' : 'warning'" role="status">{{ job.push.summary }}</div><ol class="batch-results"><li v-for="r in job.push.rows" :key="r.branch" :data-status="r.status"><div class="preview-heading"><strong>{{ r.branch }} → {{ r.remote }}/{{ r.branch }}</strong><span class="badge">{{ statusLabel(r.status) }}</span></div><p>{{ r.summary }}</p><p class="hint">{{ r.head.slice(0,10) }} · {{ r.ref }}</p></li></ol></section>
@@ -362,7 +364,7 @@ window.BatchDialog = (() => {
         </div>
         <div class="batch-footer">
           <template v-if="screen==='edit'">
-            <p v-if="preview" class="hint batch-confirm-note">{{ parallelism > 1 ? '确认后并发同步，冲突自动交给 Codex。成功项执行 hooks 并在本地提交，失败项保留现场。全部完成后可统一预览推送。' : '确认后将按上述顺序合并，由 Codex 处理冲突，并自动创建本地合并提交（执行正常 hooks）。失败即停止，保留现场；不推送。' }}</p>
+            <p v-if="preview" class="hint batch-confirm-note">{{ parallelism > 1 ? '确认后并发同步，冲突自动交给 '+selectedAgent+'。成功项执行 hooks 并在本地提交，失败项保留现场。全部完成后可统一预览推送。' : '确认后将按上述顺序合并，由 '+selectedAgent+' 处理冲突，并自动创建本地合并提交（执行正常 hooks）。失败即停止，保留现场；不推送。' }}</p>
             <p v-else class="hint">{{ sources.length }} 个来源 → {{ targets.length }} 个目标 · 每侧最多 30 项 · 预览后再确认执行</p>
             <div class="batch-footer-actions"><button v-if="preview" @click="backToEdit" :disabled="loading">返回调整</button><button v-if="preview" class="primary" @click="start" :disabled="loading">确认合并并本地提交</button><button v-else class="primary" @click="generate" :disabled="loading || !ready">更新并预览</button></div>
           </template>

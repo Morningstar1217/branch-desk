@@ -271,11 +271,20 @@ main { min-width: 0; width: 100%; margin: 0; }
 .project-switch-menu button:hover, .project-switch-menu button[aria-current=true] { background: var(--accent-soft); }
 .project-switch-menu small { display: block; color: var(--muted); overflow-wrap: anywhere; }
 .project-settings-button svg { display: block; width: 18px; height: 18px; }
-.batch-dialog.project-dialog { width: min(760px, calc(100vw - 24px)); max-height: min(88dvh, 900px); overflow-y: auto; }
-.project-dialog > .preview-heading { align-items: flex-start; flex-direction: row; flex-wrap: wrap; }
-.project-dialog > .preview-heading > .project-row-actions { justify-content: flex-end; max-width: 100%; margin-inline-start: auto; }
-.project-dialog > .preview-heading .hint { margin-top: 6px; }
+.batch-dialog.project-dialog {
+  --project-dialog-inset: 20px;
+  width: min(760px, calc(100vw - 24px));
+  max-height: min(88dvh, 900px);
+  padding: 0;
+  overflow: hidden;
+}
+.project-dialog[open] { display: flex; flex-direction: column; }
+.project-dialog-content { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 20px var(--project-dialog-inset) 0; }
+.project-dialog-content > .preview-heading { align-items: flex-start; flex-direction: row; flex-wrap: wrap; }
+.project-dialog-content > .preview-heading > .project-row-actions { justify-content: flex-end; max-width: 100%; margin-inline-start: auto; }
+.project-dialog-content > .preview-heading .hint { margin-top: 6px; }
 .project-dialog-section { padding: 16px 0; border-bottom: 1px solid var(--line-soft); }
+.project-dialog-content > .project-dialog-section:last-child { border-bottom: 0; }
 .project-dialog-section h3 { font-size: 16px; margin: 0 0 12px; }
 .appearance-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .appearance-options > button[aria-pressed=true] { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
@@ -305,7 +314,15 @@ main { min-width: 0; width: 100%; margin: 0; }
 .project-enabled { display: flex; align-items: center; gap: 8px; margin: 0 0 16px; }
 .project-feishu-grid > .project-space-link { margin: -8px 0 0; }
 .project-save-actions { display: flex; justify-content: flex-end; margin-top: 16px; }
-.project-dialog .page-actions { justify-content: flex-end; margin-top: 16px; }
+.project-dialog > .project-dialog-footer {
+  flex-shrink: 0;
+  width: auto;
+  justify-content: flex-end;
+  margin-inline: var(--project-dialog-inset);
+  padding: 16px 0 20px;
+  border-top: 1px solid var(--line-soft);
+}
+@media (max-width: 600px) { .batch-dialog.project-dialog { --project-dialog-inset: 16px; } }
 .service-processes { margin: 10px 0; max-height: 180px; overflow-y: auto; border-top: 1px solid var(--line-soft); font-size: 12px; }
 .service-processes > div { padding: 8px 0; border-bottom: 1px solid var(--line-soft); }
 .service-processes p { margin: 2px 0; overflow-wrap: anywhere; }
@@ -530,7 +547,7 @@ label { display: block; font-size: 12px; margin-bottom: 8px; font-weight: 550; c
 .draft-recovery > div { display: flex; flex-wrap: wrap; gap: 8px; }
 .draft-badge, .task-running { color: var(--accent); font-size: 11px; }
 .schedule-check { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 400; }
-.schedule-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.schedule-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
 .schedule-fields input { display: block; width: 100%; margin-top: 8px; }
 .schedule-actions { justify-content: flex-end; margin-top: 16px; }
 .table-scroll-hint { display: none; }
@@ -571,11 +588,6 @@ label { display: block; font-size: 12px; margin-bottom: 8px; font-weight: 550; c
 .task-more-content > p.hint + p.hint { margin-top: 2px; padding-top: 0; border-top: 0; }
 .schedule-table td:last-child { min-width: 270px; max-width: 360px; white-space: normal; }
 .schedule-no-rows { text-align: center; padding: 45px 18px !important; color: var(--muted); }
-.schedule-confirm { margin-top: 16px; padding: 16px; background: var(--accent-soft); border: 1px solid var(--accent-line); border-radius: 12px; }
-.schedule-confirm table { margin: 15px 0; }
-.schedule-confirm .cleared { color: var(--red); }
-.schedule-confirm > button { margin-top: 14px; }
-.schedule-editor { border-color: var(--accent-line); }
 .development-status { overflow-wrap: anywhere; }
 .development-status[data-status] { border: 1px solid var(--line); padding: 8px 10px; background: var(--field); border-radius: var(--control-radius); }
 .development-status[data-status=blocked], .development-status[data-status=failed] { color: var(--amber); border-color: var(--warning-line); background: var(--warning-bg); }
@@ -607,7 +619,6 @@ html.branch-desk-desktop, .branch-desk-desktop body, .branch-desk-desktop #app {
   .patch-review { grid-template-columns: minmax(145px, 28%) minmax(0, 1fr); }
   .action-bar { align-items: stretch; flex-direction: column; }
   .action-bar button { max-width: 100%; }
-  .schedule-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
   .module-pages { padding: 16px 12px 12px; }
@@ -665,6 +676,7 @@ html.branch-desk-desktop, .branch-desk-desktop body, .branch-desk-desktop #app {
 .batch-dialog { width: min(960px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); overflow-y: auto; color: var(--text); background: var(--surface); border: 1px solid var(--line-strong); border-radius: 16px; padding: 20px; box-shadow: var(--shadow-float); }
 .batch-dialog::backdrop { background: var(--backdrop); }
 .batch-dialog h2 { margin: 4px 0 0; }
+.batch-dialog.schedule-editor { width: min(640px, calc(100vw - 32px)); overflow-wrap: anywhere; overscroll-behavior: contain; }
 .batch-dialog.action-confirm-dialog { width: min(560px, calc(100vw - 32px)); padding: 0; overflow: hidden; }
 .action-confirm-dialog[open] { display: flex; flex-direction: column; }
 .action-confirm-dialog .batch-header { padding-bottom: 16px; }

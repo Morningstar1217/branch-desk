@@ -126,25 +126,32 @@ async function withFixture(run, now) { const f = fixture(now); try { await run(f
     assert.equal(f.ui.operationProgress.value, '');
   }));
 
-  await check('saving keeps the reviewed values visible during the request and requires a new preview after failure', () => withFixture(async f => {
+  await check('saving previews current values once and preserves the draft after failure', () => withFixture(async f => {
     let rejectSave;
     const response = new Promise((_, reject) => { rejectSave = reject; });
-    const saveRequests = [];
+    const requests = [];
     f.props.api = (route, payload) => {
+      requests.push({ route, payload: plain(payload) });
+      if (route === 'schedule/preview') return Promise.resolve({ plan: 'fixture' });
       assert.equal(route, 'schedule/save');
-      saveRequests.push(plain(payload));
       return response;
     };
-    const plan = { plan: 'fixture', changes: [{ field: 'points', before: 1, after: 2 }] };
-    f.ui.plan.value = plan;
+    const editor = { work_item_id: '900', node_id: 'front', fingerprint: 'current' };
+    const values = { start: '', end: '', points: 2, actual: '' };
+    f.ui.editor.value = editor;
+    f.ui.draft.value = values;
     const pending = f.ui.save();
     assert.equal(f.ui.operationProgress.value, '保存排期并核验');
-    assert.deepEqual(plain(f.ui.plan.value), plan);
+    assert.deepEqual(plain(f.ui.draft.value), values);
     await f.ui.save();
-    assert.deepEqual(saveRequests, [{ plan: 'fixture' }]);
+    assert.deepEqual(requests, [
+      { route: 'schedule/preview', payload: { ...editor, values } },
+      { route: 'schedule/save', payload: { plan: 'fixture' } },
+    ]);
     rejectSave(Error('模拟保存失败'));
     await pending;
-    assert.equal(f.ui.plan.value, null);
+    assert.deepEqual(plain(f.ui.editor.value), editor);
+    assert.deepEqual(plain(f.ui.draft.value), values);
     assert.equal(f.ui.operationProgress.value, '');
     assert.deepEqual(f.messages, [{ message: '模拟保存失败', type: 'error' }]);
   }));

@@ -1,9 +1,9 @@
 /* global Vue */
 const SchedulePanel = {
-  props: { api: { type: Function, required: true }, confirmAction: { type: Function, required: true }, mergeRelease: { type: Function, required: true }, showMessage: { type: Function, required: true }, workspaceKey: { type: String, default: '' }, spaceId: { type: String, default: '' }, legacySpaceId: { type: String, default: '' }, nodeName: { type: String, default: '前端开发' }, locked: { type: Boolean, default: false }, focusTask: { type: Object, default: null } },
+  props: { api: { type: Function, required: true }, confirmAction: { type: Function, required: true }, mergeRelease: { type: Function, required: true }, showMessage: { type: Function, required: true }, workspaceKey: { type: String, default: '' }, spaceId: { type: String, default: '' }, legacySpaceId: { type: String, default: '' }, nodeName: { type: String, default: '前端开发' }, locked: { type: Boolean, default: false }, agentName: { type: String, default: 'Codex' }, focusTask: { type: Object, default: null } },
   emits: ['open-branch', 'loaded', 'locked', 'dirty'],
   setup(props, context) {
-    const { ref, computed, watch, nextTick, onMounted, onUnmounted } = Vue;
+    const { ref, computed, watch, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } = Vue;
     const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
     const addDays = (value, amount) => {
       const d = new Date(value + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + amount);
@@ -36,7 +36,7 @@ const SchedulePanel = {
     const draftFields = ['start', 'end', 'points', 'actual'];
     const localDrafts = ref({}), pendingDraft = ref(null), draftWarning = ref(''), draftSaved = ref(false);
     let draftStorageKey = '';
-    const busy = ref(false), busyLabel = ref(''), editor = ref(null), draft = ref({}), plan = ref(null);
+    const busy = ref(false), busyLabel = ref(''), editor = ref(null), draft = ref({}), editDialog = ref(null);
     const development = ref({}), developmentReady = ref(false), developmentError = ref('');
     const links = ref({}), linksReady = ref(false), linksError = ref('');
     const moreId = ref('');
@@ -46,9 +46,10 @@ const SchedulePanel = {
     const linkOptions = computed(() => linkBranches.value.filter(branch =>
       `${branch.name} ${branch.path}`.toLowerCase().includes(linkSearch.value.toLowerCase())));
     const linkValid = computed(() => linkBranches.value.some(branch => branch.ref === linkRef.value));
+    const developmentAgent = computed(() => props.agentName || 'Codex');
     const developing = computed(() => Object.values(development.value).some(job => job.status === 'running'));
     const operationProgress = computed(() => busy.value ? busyLabel.value :
-      developing.value ? 'Codex 正在读取需求并生成计划' : '');
+      developing.value ? (Object.values(development.value).some(job => job.status === 'running' && job.tool === 'dsh') ? 'DSH' : 'Codex') + ' 正在读取需求并生成计划' : '');
     let developmentTimer, stopped = false;
     const display = value => value === null || value === undefined || value === '' ? '未填写' : value;
     const formatTotal = value => typeof value === 'number'
@@ -121,7 +122,7 @@ const SchedulePanel = {
     function restoreDraft() {
       if (!pendingDraft.value || busy.value) return;
       const values = Object.fromEntries(draftFields.map(key => [key, pendingDraft.value.values[key]]));
-      pendingDraft.value = null; draft.value = values; plan.value = null;
+      pendingDraft.value = null; draft.value = values;
     }
     function discardDraft() {
       if (busy.value) return;
@@ -345,10 +346,10 @@ const SchedulePanel = {
       if (restart && !previousUrl) return;
       if (restart) {
         if (!await props.confirmAction({ title: '重新读取需求', confirmLabel: '重新读取并生成计划',
-          message: '重新读取此需求并生成新计划？\n将新建 Codex 会话，保留旧会话及已有代码，不自动继续开发。\n若旧会话仍在开发，请先停止旧任务，避免同时修改同一 worktree。' })) return;
+          message: '重新读取此需求并生成新计划？\n将新建 ' + developmentAgent.value + ' 会话，保留旧会话及已有代码，不自动继续开发。\n若旧会话仍在开发，请先停止旧任务，避免同时修改同一 worktree。' })) return;
         if (stopped || busy.value || props.locked || !developmentReady.value || developing.value || development.value[row.work_item_id]?.url !== previousUrl) return;
       }
-      return run('启动 Codex 需求读取', async () => {
+      return run('启动 ' + developmentAgent.value + ' 需求读取', async () => {
         try {
           const request = { work_item_id: row.work_item_id };
           if (restart) request.restart_from = previousUrl;
@@ -363,7 +364,12 @@ const SchedulePanel = {
         }
       });
     }
+    async function showEditor() {
+      await nextTick();
+      if (editDialog.value && !editDialog.value.open) editDialog.value.showModal();
+    }
     async function edit(row) {
+      if (busy.value || locked.value || editor.value || stopped) return;
       await run('读取排期详情', async () => {
         const value = await props.api('schedule/detail', { work_item_id: row.work_item_id, node_id: row.node_id });
         row.url = value.url;
@@ -371,12 +377,8 @@ const SchedulePanel = {
         editor.value = { ...value, name: row.name, lookup_node_id: row.node_id };
         pendingDraft.value = localDrafts.value[draftId(editor.value)] || null; draftSaved.value = false;
         draft.value = Object.fromEntries(Object.entries(value.before).map(([key, item]) => [key, item ?? '']));
-        plan.value = null;
       });
-      if (editor.value) {
-        await nextTick();
-        document.getElementById('schedule-start')?.focus();
-      }
+      if (editor.value) await showEditor();
     }
     function completeNode(row) {
       if (locked.value || editor.value || !data.value?.can_complete_node || !row.editable || row.passed) return;
@@ -388,16 +390,24 @@ const SchedulePanel = {
         props.showMessage(result.message);
       });
     }
+    function closeEditor() {
+      editDialog.value?.close();
+      editor.value = null;
+      pendingDraft.value = null;
+    }
+    async function focusScheduleSearch() {
+      await nextTick();
+      if (!editor.value && !stopped) document.getElementById('schedule-search')?.focus();
+    }
     async function cancel() {
-      if (busy.value) return;
+      if (busy.value || !editor.value) return;
       const current = editor.value;
       if (draftDirty.value && !await props.confirmAction({ title: '放弃本次排期修改？', confirmLabel: '放弃修改',
         message: '将删除此节点的本地草稿，飞书排期保持原值。取消可继续编辑。' })) return;
       if (busy.value || stopped || editor.value !== current) return;
       if (!pendingDraft.value) removeStoredDraft();
-      editor.value = null; plan.value = null;
-      pendingDraft.value = null;
-      nextTick(() => document.getElementById('schedule-search')?.focus());
+      closeEditor();
+      await focusScheduleSearch();
     }
     function openItem(row) {
       if (busy.value) return;
@@ -412,30 +422,25 @@ const SchedulePanel = {
         } catch (e) { if (page) page.close(); throw e; }
       });
     }
-    function clear() { if (!busy.value && !pendingDraft.value) { draft.value = { start: '', end: '', points: '', actual: '' }; plan.value = null; } }
-    function preview() {
-      if (!editor.value || pendingDraft.value) return;
-      return run('预览排期修改', async () => {
-        plan.value = null;
-        plan.value = await props.api('schedule/preview', { work_item_id: editor.value.work_item_id,
-          node_id: editor.value.node_id, fingerprint: editor.value.fingerprint, values: { ...draft.value } });
-      });
+    function clear() {
+      if (!busy.value && !pendingDraft.value) draft.value = { start: '', end: '', points: '', actual: '' };
     }
-    function save() {
-      if (!plan.value || busy.value) return;
-      return run('保存排期并核验', async () => {
-        let result;
-        try { result = await props.api('schedule/save', { plan: plan.value.plan }); }
-        finally { plan.value = null; }
-        removeStoredDraft(); pendingDraft.value = null;
-        editor.value = null;
+    async function save() {
+      if (!editor.value || pendingDraft.value || busy.value || locked.value || stopped) return;
+      const { work_item_id, node_id, fingerprint } = editor.value;
+      await run('保存排期并核验', async () => {
+        const { plan } = await props.api('schedule/preview', { work_item_id, node_id, fingerprint, values: { ...draft.value } });
+        const result = await props.api('schedule/save', { plan });
+        removeStoredDraft();
+        closeEditor();
         props.showMessage(result.message);
         busyLabel.value = '刷新开发排期';
         try { await readSchedule(); }
         catch (e) { showError('保存已回读核验，但列表刷新失败：' + e.message); }
       });
+      if (!editor.value) await focusScheduleSearch();
     }
-    watch(draft, () => { plan.value = null; persistDraft(); }, { deep: true, flush: 'sync' });
+    watch(draft, persistDraft, { deep: true, flush: 'sync' });
     watch(draftDirty, value => context?.emit('dirty', value));
     watch([rows, busy, locked, editor, development], () => closeMore(), { flush: 'sync' });
     watch([busy, editor], () => context?.emit('locked', busy.value || !!editor.value));
@@ -446,15 +451,17 @@ const SchedulePanel = {
       nextTick(() => document.getElementById('schedule-search')?.focus());
     }, { immediate: true });
     onMounted(async () => { globalThis.addEventListener?.('pagehide', persistDraft); await Promise.all([readDevelopment(), readLinks()]); await week(); });
+    onActivated(() => { if (editor.value) return showEditor(); });
+    onDeactivated(() => editDialog.value?.close());
     onUnmounted(() => { closeMore(); persistDraft(); stopped = true; clearTimeout(developmentTimer); globalThis.removeEventListener?.('pagehide', persistDraft); context?.emit('dirty', false); context?.emit('locked', false); });
     return { start, end, search, data, releases, nodeName: computed(() => props.nodeName),
       scheduleView, releaseData, releaseStart, releaseEnd, releaseFilter, releaseSearch, selectedReleases, loadedReleaseRange, releaseUpdated,
       releaseRows, releasePresets, releaseBranchIssue, selectableReleases, selectedReleaseRows, selectedReleaseBranches, allReleasesSelected,
       releaseRangePending, releaseSelectionLocked, refreshRelease, chooseReleasePreset, switchScheduleView, toggleAllReleases, mergeSelectedReleases,
       rowFilter, rowFilters, refreshedAt, loadedRange, localDrafts, pendingDraft, draftWarning, draftSaved, draftDirty, hasDraft, restoreDraft, discardDraft, requestLeave, moreId, moreToggled, selectMore,
-      rows, busy, operationProgress, editor, draft, plan, development, developmentReady, developmentError, developing,
+      rows, busy, operationProgress, editor, draft, editDialog, development, developmentReady, developmentError, developing,
       links, linksReady, linksError, readLinks, linkDialog, linkRow, linkRef, linkSearch, linkExpected, linkOptions, linkValid, locked, openLink, saveLink, openLinkedBranch,
-      startDevelopment, display, formatTotal, refresh, week, shiftWeek, edit, completeNode, cancel, openItem, clear, preview, save };
+      startDevelopment, developmentAgent, display, formatTotal, refresh, week, shiftWeek, edit, completeNode, cancel, openItem, clear, save };
   },
   template: `
     <main class="schedule-page">
@@ -500,17 +507,16 @@ const SchedulePanel = {
         <div class="schedule-toolbar"><div class="week-switch" role="group" aria-label="按周切换"><button @click="shiftWeek(-1)" :disabled="busy">上一周</button><button @click="week()" :disabled="busy">本周</button><button @click="shiftWeek(1)" :disabled="busy">下一周</button></div><label>开始日期<input type="date" v-model="start" :disabled="busy"></label><label>结束日期<input type="date" v-model="end" :disabled="busy"></label><button class="primary" @click="refresh" :disabled="busy || !start || !end">查询排期</button></div>
         <div class="schedule-summary"><template v-if="data"><span>本次{{ nodeName }}估分<b>{{ formatTotal(data.total_points) }}</b></span></template><span v-if="refreshedAt" class="schedule-updated" role="status">最近读取 {{ refreshedAt }}<template v-if="loadedRange"> · {{ loadedRange.start }} — {{ loadedRange.end }}</template></span><span class="range-note">北京时间 · 查询范围最多 90 天</span></div>
       </section>
-      <section v-if="editor" class="panel schedule-editor" aria-labelledby="schedule-edit-title">
+      <dialog v-if="editor" ref="editDialog" class="batch-dialog schedule-editor" aria-labelledby="schedule-edit-title" @cancel.prevent="cancel">
         <div class="panel-label">填写本人排期 · {{ editor.user.name }}</div><h2 id="schedule-edit-title">{{ editor.name }}</h2><p class="muted">{{ editor.node_name }} · <a :href="editor.url" target="_blank" rel="noopener noreferrer">需求详情 ↗</a></p>
-        <div v-if="pendingDraft" class="draft-recovery" role="status"><span>发现此节点的本地草稿。已重新读取飞书当前值，恢复后请核对并重新预览。</span><div><button @click="restoreDraft" :disabled="busy">恢复草稿</button><button @click="discardDraft" :disabled="busy">删除草稿</button></div></div>
+        <div v-if="pendingDraft" class="draft-recovery" role="status"><span>发现此节点的本地草稿。已重新读取飞书当前值，恢复后请核对再保存。</span><div><button @click="restoreDraft" :disabled="busy">恢复草稿</button><button @click="discardDraft" :disabled="busy">删除草稿</button></div></div>
         <p v-else-if="draftDirty" class="hint" role="status">{{ draftSaved ? '草稿已保存在本机，尚未写入飞书。' : '修改尚未写入飞书；本地草稿当前不可用。' }}</p>
-        <form @submit.prevent="preview">
-          <div class="schedule-fields"><label for="schedule-start">开始日期<input id="schedule-start" type="date" v-model="draft.start" :disabled="busy || !!pendingDraft"></label><label for="schedule-end">结束日期<input id="schedule-end" type="date" v-model="draft.end" :disabled="busy || !!pendingDraft"></label><label for="schedule-points">估分<input id="schedule-points" type="number" min="0" step="any" v-model="draft.points" :disabled="busy || !!pendingDraft" placeholder="未填写"></label><label for="schedule-actual">实际工时<input id="schedule-actual" type="number" min="0" step="any" v-model="draft.actual" :disabled="busy || !!pendingDraft" placeholder="未填写"></label></div>
+        <form @submit.prevent="save" :aria-busy="busy">
+          <div class="schedule-fields"><label for="schedule-start">开始日期<input id="schedule-start" type="date" v-model="draft.start" :disabled="busy || !!pendingDraft" autofocus></label><label for="schedule-end">结束日期<input id="schedule-end" type="date" v-model="draft.end" :disabled="busy || !!pendingDraft"></label><label for="schedule-points">估分<input id="schedule-points" type="number" min="0" step="any" v-model="draft.points" :disabled="busy || !!pendingDraft" placeholder="未填写"></label><label for="schedule-actual">实际工时<input id="schedule-actual" type="number" min="0" step="any" v-model="draft.actual" :disabled="busy || !!pendingDraft" placeholder="未填写"></label></div>
           <p class="hint">估分、实际工时沿用飞书字段的数值单位；0 会保留为 0。日期需同时填写或同时清空。仅修改本人记录。</p>
-          <div class="schedule-actions"><button type="button" @click="clear" :disabled="busy || !!pendingDraft">清空本人排期字段</button><button type="button" @click="cancel" :disabled="busy">取消</button><button class="primary" type="submit" :disabled="busy || !!pendingDraft">预览修改</button></div>
+          <div class="schedule-actions"><button type="button" @click="clear" :disabled="busy || !!pendingDraft">清空本人排期字段</button><button type="button" @click="cancel" :disabled="busy">取消</button><button class="primary" type="submit" :disabled="busy || locked || !!pendingDraft">{{ busy ? '保存中…' : '确定' }}</button></div>
         </form>
-        <div v-if="plan" class="schedule-confirm"><h2>确认写入飞书</h2><table><thead><tr><th>字段</th><th>原值</th><th>修改为</th></tr></thead><tbody><tr v-for="change in plan.changes" :key="change.field"><th>{{ change.label }}</th><td>{{ display(change.before) }}</td><td :class="{cleared:change.after===null || change.after===''}">{{ change.after===null || change.after==='' ? '清空' : change.after }}</td></tr></tbody></table><p class="hint">预览 5 分钟有效。确认后会写入飞书项目，并重新读取核验。</p><button class="primary" @click="save" :disabled="busy">确认保存到飞书</button></div>
-      </section>
+      </dialog>
       <section v-show="scheduleView==='schedule'" class="panel" :inert="!!editor">
         <div class="schedule-list-tools"><h2>已排期 <span class="badge">{{ rows.length }}</span></h2><label class="sr-only" for="schedule-search">搜索任务、版本或上线日期</label><input id="schedule-search" v-model="search" placeholder="搜索任务、节点、编号、版本或上线日期…" :disabled="busy"></div>
         <div class="schedule-filters" role="group" aria-label="筛选已加载的排期"><button v-for="filter in rowFilters" :key="filter.id" @click="rowFilter=filter.id" :aria-pressed="rowFilter===filter.id" :disabled="busy || (filter.id==='linked' && !linksReady)">{{ filter.label }} <span class="badge">{{ filter.count }}</span></button><span class="hint">仅{{ nodeName }} · 当前已加载日期范围</span></div>
@@ -518,7 +524,7 @@ const SchedulePanel = {
           <template v-if="releases[row.work_item_id]?.status==='ready'"><div v-for="version in releases[row.work_item_id].versions" :key="version.id" class="schedule-release-entry"><strong v-if="version.date" class="schedule-release-date">{{ version.date }}</strong><span v-else class="schedule-release-state" :class="{'release-unavailable':version.status==='unavailable'}">{{ version.status==='unavailable' ? '读取失败' : '未填写发布日期' }}</span><div class="schedule-release-name">{{ version.name || '版本信息读取失败' }}</div></div></template>
           <span v-else class="schedule-release-state" :class="{'release-unavailable':releases[row.work_item_id]?.status==='unavailable'}">{{ !releases[row.work_item_id] ? '读取中…' : releases[row.work_item_id].status==='unassigned' ? '未关联版本' : '读取失败' }}</span>
         </td><td>{{ display(row.points) }}</td><td><div class="schedule-row-actions">
-          <button v-if="row.developable!==false && !development[row.work_item_id]?.url" class="primary" @click="startDevelopment(row)" :disabled="busy || locked || developing || !developmentReady" title="读取需求并生成计划，实施仍需在 Codex 中确认">{{ ['failed','blocked'].includes(development[row.work_item_id]?.status) ? '重试读取需求' : '开发' }}</button>
+          <button v-if="row.developable!==false && !development[row.work_item_id]?.url" class="primary" @click="startDevelopment(row)" :disabled="busy || locked || developing || !developmentReady" :title="'读取需求并生成计划，实施仍需在 '+developmentAgent+' 中确认'">{{ ['failed','blocked'].includes(development[row.work_item_id]?.status) ? '重试读取需求' : '开发' }}</button>
           <a v-if="development[row.work_item_id]?.url && development[row.work_item_id].status!=='running'" :href="development[row.work_item_id].url">打开开发任务 ↗</a>
           <span v-if="development[row.work_item_id]?.status==='running'" class="task-running" role="status">读取需求中…</span>
           <button v-if="links[row.work_item_id]?.branch_ref" @click="openLinkedBranch(row)" :disabled="busy || locked || !linksReady" :title="links[row.work_item_id].branch_ref.replace('refs/heads/', '')">进入分支</button>

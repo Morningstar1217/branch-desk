@@ -604,44 +604,6 @@ class RequestChecks(unittest.TestCase):
         handler.server = SimpleNamespace(server_port=8123, token="test-token")
         return handler
 
-    def branch_testing_handler(self, route, data):
-        handler = self.handler({'Host': '127.0.0.1:8123', 'X-Session-Token': 'test-token', 'Content-Type': 'application/json'})
-        body = json.dumps(data).encode()
-        handler.headers['Content-Length'] = str(len(body))
-        handler.rfile, handler.path = io.BytesIO(body), '/api/' + route
-        handler.server.repo = SimpleNamespace(batch=SimpleNamespace(guard=Mock()))
-        handler.server.testing = SimpleNamespace(start=Mock(return_value={'status': 'running'}), status=Mock(return_value={}), guard=Mock())
-        handler.server.development = SimpleNamespace(guard_worktree=Mock())
-        handler.reply = Mock()
-        return handler
-
-    def test_branch_testing_route_dispatches_and_services_status_includes_jobs(self):
-        payload = {'path': '/fixture/worktree', 'branch': 'M-1-需求'}
-        handler = self.branch_testing_handler('testing/start', payload)
-        handler.do_POST()
-        handler.server.development.guard_worktree.assert_called_once_with(payload['path'])
-        handler.server.testing.start.assert_called_once_with(payload)
-        handler.reply.assert_called_once_with(200, {'status': 'running'})
-        handler = self.branch_testing_handler('services/status', {})
-        handler.server.services = SimpleNamespace(status=Mock(return_value={'items': {}}))
-        handler.server.testing.status.return_value = {'/fixture': {'status': 'running'}}
-        handler.do_POST()
-        handler.reply.assert_called_once_with(200, {'items': {}, 'testing': {'/fixture': {'status': 'running'}}})
-        handler.server.testing.guard.assert_not_called()
-
-    def test_branch_testing_guard_rejects_mutation_and_conflicting_development(self):
-        for route in ('services/stop', 'branch/update', 'runtime/restart', 'projects/update'):
-            with self.subTest(route=route):
-                handler = self.branch_testing_handler(route, {})
-                handler.server.testing.guard.side_effect = ValueError('测试任务仍在运行')
-                handler.do_POST()
-                handler.reply.assert_called_once_with(400, {'error': '测试任务仍在运行'})
-        handler = self.branch_testing_handler('testing/start', {'path': '/fixture', 'branch': 'task'})
-        handler.server.development.guard_worktree.side_effect = ValueError('目标工作区正在进行开发读取')
-        handler.do_POST()
-        handler.server.testing.start.assert_not_called()
-        self.assertEqual(handler.reply.call_args.args[0], 400)
-
     def test_host_origin_and_fetch_site_are_checked(self):
         self.handler({"Host": "127.0.0.1:8123", "Origin": "http://127.0.0.1:8123"}).headers_ok()
         for headers in ({"Host": "evil.example:8123"},

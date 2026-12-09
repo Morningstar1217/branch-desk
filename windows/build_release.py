@@ -19,7 +19,7 @@ EXPECTED = {
 }
 MODULES = ('server.py', 'platform_config.py', 'platform_support.py', 'workbench_runtime.py',
            'worktree_services.py', 'backend_services.py', 'launch_codex.py', 'operation_history.py',
-           'conflict_resolver.py', 'development.py', 'branch_testing.py', 'feishu_project.py', 'batch_merge.py',
+           'conflict_resolver.py', 'development.py', 'agent_tools.py', 'feishu_project.py', 'batch_merge.py',
            'test_platform_support.py')
 WEB = ('index.html', 'app.js', 'style.css', 'schedule.js', 'batch.js', 'favicon.svg',
        'vendor/vue.global.prod.js', 'vendor/VUE-LICENSE')

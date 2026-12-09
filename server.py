@@ -19,15 +19,16 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from conflict_resolver import ConflictResolver, open_codex
+from agent_tools import DshRun, DSH_CHAT, chat_url, dsh_command, open_dsh
 from feishu_project import FeishuProject, ScheduleError
 from development import DevelopmentLauncher
-from branch_testing import BranchTestingLauncher
 from worktree_services import WorktreeServices, service_options, validate_service_config
 from backend_services import BackendServices
 from batch_merge import BatchMerger, SYNC_WORKERS
 from operation_history import LEGACY_SPACE_ID, OperationHistory, record_operation
 from workbench_runtime import RuntimeSession, RuntimeError as WorkbenchRuntimeError
-from platform_config import ProjectRegistry, history_file, project_id, read_pinned, repository, write_pinned
+from platform_config import (ProjectRegistry, history_file, normalize_agent_tools,
+                             project_id, read_pinned, repository, validate_agent_tools, write_pinned)
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -106,8 +107,14 @@ class Repository:
         self.merged_cleanup_plans = {}
         self.history = None
         self.development = None
-        self.resolver = ConflictResolver(git)
+        self.projects = None
+        self.conversation_lock = threading.Lock()
+        self.conversation_job = {}
+        self.resolver = ConflictResolver(git, lambda: self.agent_tool('conflict'))
         self.batch = BatchMerger(self)
+
+    def agent_tool(self, scene):
+        return self.projects.agent_tools(self.common)[scene] if self.projects else 'codex'
 
     def guard_development(self, path=None, ref=None):
         if self.development:
@@ -704,8 +711,11 @@ class Repository:
         if git(path, 'merge-base', '--is-ancestor', head, sha, allowed=(0, 1))[0]:
             if branch == 'master':
                 raise GuardError('本地 master 与 origin/master 已分叉，请先人工审查处理。')
-            if not shutil.which('codex'):
+            tool = self.agent_tool('conflict')
+            if tool == 'codex' and not shutil.which('codex'):
                 raise GuardError('未找到 Codex CLI，请先安装并登录后更新分叉分支。')
+            if tool == 'dsh':
+                platform.resolve_agent_executable(tool)
             preview = self.preview(path, tracking)
             if preview['sourceSha'] != sha or preview['state'] != state:
                 self.plans.pop(preview['plan'], None)
@@ -850,12 +860,71 @@ class Repository:
         prompt = (f'请在已有工作区 {json.dumps(state["path"], ensure_ascii=False)} 中处理，'
                   f'先核对该目录当前分支为「{branch}」。\n'
                   f'打开「{branch}」，进行调整：')
+        if self.agent_tool('conversation') == 'dsh':
+            return self.start_dsh_conversation(state, prompt)
         url = 'codex://new?' + urlencode({'path': project_path, 'prompt': prompt})
         try:
             open_codex(url)
         except (OSError, subprocess.SubprocessError):
             raise GuardError('无法打开 Codex，请检查本机桌面应用。') from None
         return dict(branch=branch)
+
+    def start_dsh_conversation(self, state, prompt):
+        executable = platform.resolve_agent_executable('dsh')
+        args = dsh_command(executable)
+        with self.conversation_lock:
+            if self.conversation_job.get('status') == 'running':
+                raise GuardError('已有 DSH 对话正在创建，请等待完成。')
+            job = dict(id=secrets.token_hex(16), branch=state['branch'], tool='dsh', status='running', url='')
+            self.conversation_job = job
+            worker = threading.Thread(target=self.create_dsh_conversation, args=(job, args, executable, state, prompt),
+                                      daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                self.conversation_job = {}
+                raise GuardError('无法启动 DSH 对话，请重试。') from None
+            return dict(job)
+
+    def create_dsh_conversation(self, job, args, executable, state, prompt):
+        outcome = dict(status='failed', summary='DSH 对话初始化未完成，请检查 headless 登录及配置。')
+        url = ''
+        try:
+            path = state['path']
+            if self.snapshot(path)['branch'] != state['branch']:
+                raise GuardError('工作区分支已变化，请刷新列表后重试。')
+            prompt += '\n这是新对话的工作区上下文。请只简短确认并等用户给出具体要求，不调用工具，不修改任何文件。'
+            try:
+                result = subprocess.run(args, input=prompt, cwd=path, capture_output=True, text=True,
+                                        encoding='utf-8', errors='replace', timeout=180,
+                                        env=platform.agent_child_env('dsh', executable=executable),
+                                        **platform.child_options())
+                stdout, completed = result.stdout, result.returncode == 0
+            except subprocess.TimeoutExpired as error:
+                stdout, completed = (error.stdout or b'').decode('utf-8', errors='replace'), False
+                outcome['summary'] = 'DSH 对话初始化超时，请检查运行状态。'
+            run = DshRun(path)
+            for line in stdout.splitlines():
+                url = run.event(json.loads(line)) or url
+            if completed and run.report and url:
+                outcome = dict(status='finished')
+                try:
+                    open_dsh()
+                except (OSError, subprocess.SubprocessError):
+                    outcome['warning'] = 'DSH 对话已创建，请手动打开应用。'
+        except GuardError as error:
+            outcome['summary'] = str(error)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            with self.conversation_lock:
+                job.update(outcome, url=url)
+
+    def dsh_conversation_status(self, identifier):
+        with self.conversation_lock:
+            if not identifier or identifier != self.conversation_job.get('id'):
+                raise GuardError('DSH 对话记录已变化，请重新选择分支。')
+            return dict(self.conversation_job)
 
     def merge_preflight(self, path, head, source):
         try:
@@ -1508,7 +1577,8 @@ class Handler(BaseHTTPRequestHandler):
         _, current = self.server.projects.current(repo.common)
         options = service_options(repo.root)
         return dict(**listing,
-                    settings=dict(service={**options['defaults'], **current.get('service', {})},
+                    settings=dict(agent_tools=normalize_agent_tools(current.get('agent_tools')),
+                                  service={**options['defaults'], **current.get('service', {})},
                                   feishu={**(self.server.schedule.config if getattr(self.server, 'feishu_warning', '')
                                               else current.get('feishu', self.server.schedule.config)),
                                           'legacy_space_id': LEGACY_SPACE_ID}),
@@ -1541,6 +1611,8 @@ class Handler(BaseHTTPRequestHandler):
             values = {key: data[key] for key in ('name', 'default') if key in data}
             if identifier == project_id(repo.common) and ('service' in data or 'feishu' in data):
                 repo.batch.guard()
+            if 'agent_tools' in data:
+                values['agent_tools'] = validate_agent_tools(data['agent_tools'])
             if 'service' in data:
                 values['service'] = validate_service_config(entry['path'], data['service'])
             if 'feishu' in data:
@@ -1597,14 +1669,10 @@ class Handler(BaseHTTPRequestHandler):
             repo = self.server.repo
             if getattr(self.server, 'restart_requested', False) is True and self.path != '/api/runtime':
                 raise GuardError('工作台正在重启，请等待重新连接。')
-            testing = getattr(self.server, 'testing', None)
-            if testing and self.path not in ('/api/testing/start', '/api/runtime', '/api/overview', '/api/status',
-                    '/api/services/status', '/api/development/status', '/api/batch/status', '/api/history', '/api/task-links'):
-                testing.guard()
             if self.path.startswith('/api/projects/'):
                 return self.project_action(repo, data)
             if (getattr(repo, 'batch', None) and self.path not in
-                    ('/api/runtime', '/api/batch/status', '/api/batch/cancel', '/api/overview', '/api/status', '/api/history', '/api/task-links', '/api/development/status', '/api/services/status', '/api/preferences') and
+                    ('/api/runtime', '/api/batch/status', '/api/batch/cancel', '/api/overview', '/api/status', '/api/history', '/api/task-links', '/api/development/status', '/api/services/status', '/api/preferences', '/api/agent/open', '/api/agent/conversation/status') and
                     not self.path.startswith('/api/schedule/')):
                 repo.batch.guard()
             if self.path == '/api/runtime':
@@ -1615,6 +1683,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise GuardError('请明确确认' + ('重启' if restart else '关闭') + '工作台后台。')
                 if restart and data.get('expected_identity') != self.server.runtime.identity['identity']:
                     raise GuardError('工作台实例已变化，请重新读取后确认。')
+                if getattr(repo, 'conversation_job', {}).get('status') == 'running':
+                    raise GuardError('DSH 对话正在创建，请等待结束后再操作。')
                 repo.resolver.guard()
                 if any(job['status'] == 'running' for job in self.server.development.status().values()):
                     raise GuardError('开发读取任务仍在运行，请等待结束后操作工作台。')
@@ -1654,11 +1724,6 @@ class Handler(BaseHTTPRequestHandler):
                 result = repo.batch.resume(data.get('plan'), data.get('confirm_additional'))
             elif self.path == "/api/services/status":
                 result = self.server.services.status(force=data.get('refresh') is True)
-                if testing:
-                    result['testing'] = testing.status()
-            elif self.path == "/api/testing/start":
-                self.server.development.guard_worktree(data.get('path'))
-                result = self.server.testing.start(data)
             elif self.path == "/api/services/start/preview":
                 if not isinstance(self.server.services, BackendServices):
                     raise GuardError("此服务无需后端启动预览。")
@@ -1749,6 +1814,17 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(self.server.services, BackendServices):
                     self.server.services.guard_update(data.get('path'))
                 result = repo.update_branch(data.get('path'), data.get('branch'), data.get('head'), data.get('confirmed'))
+            elif self.path == '/api/agent/open':
+                url = chat_url(data.get('url'))
+                if not re.fullmatch(DSH_CHAT, url):
+                    raise GuardError('DSH 会话链接无效。')
+                try:
+                    open_dsh()
+                except (OSError, subprocess.SubprocessError):
+                    raise GuardError('无法打开 DSH，请检查本机桌面应用。') from None
+                result = {'session_id': url.split('=', 1)[1]}
+            elif self.path == '/api/agent/conversation/status':
+                result = repo.dsh_conversation_status(data.get('id'))
             elif self.path == '/api/codex/new':
                 result = repo.open_codex_conversation(data.get('path'), data.get('branch'))
             elif self.path in ('/api/branch/merged/list', '/api/branch/merged/preview', '/api/branch/merged/delete'):
@@ -1841,7 +1917,7 @@ def main():
             registered = registry.add(repo.root)
             repo.history = OperationHistory(history_file(Path(__file__).resolve().parent), repo.common)
             server.repo, server.token, server.runtime = repo, restart_token or secrets.token_urlsafe(32), runtime
-            server.projects = registry
+            repo.projects = server.projects = registry
             server.feishu_warning = ''
             try:
                 server.schedule = FeishuProject(config=registered.get('feishu')) if 'feishu' in registered else FeishuProject(
@@ -1852,7 +1928,6 @@ def main():
             server.development = repo.development = DevelopmentLauncher(repo, server.schedule)
             service_class = BackendServices if service_options(repo.root).get('kind') == 'backend' else WorktreeServices
             server.services = service_class(repo, registered.get('service'))
-            server.testing = BranchTestingLauncher(repo, server.services)
             url = f"http://127.0.0.1:{server.server_port}/#{server.token}"
             runtime.publish(url)
             print("\nBranch Desk · 只监听本机，批量确认后可本地提交，不自动推送", flush=True)
@@ -1865,8 +1940,6 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            if hasattr(server, 'testing'):
-                server.testing.close()
             repo.batch.close()
             if hasattr(server, 'development'):
                 server.development.close()

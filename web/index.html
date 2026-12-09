@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="branch-desk-build" content="2026.12.01.25"><title>Branch Desk</title><link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg"><link rel="stylesheet" href="/style.css"><script defer src="/vendor/vue.global.prod.js"></script><script defer src="/schedule.js"></script><script defer src="/batch.js"></script><script defer src="/app.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="branch-desk-build" content="2026.12.07.3"><title>Branch Desk</title><link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg"><link rel="stylesheet" href="/style.css"><script defer src="/vendor/vue.global.prod.js"></script><script defer src="/schedule.js"></script><script defer src="/batch.js"></script><script defer src="/app.js"></script></head>
 <body><div id="app" v-cloak>
   <div ref="messageElement" popover="manual" class="worktree-message" :class="messageType==='error' ? 'danger' : 'success'" :role="messageType==='error' ? 'alert' : 'status'" aria-atomic="true">{{ message }}</div>
   <dialog ref="confirmationDialog" class="batch-dialog action-confirm-dialog" aria-labelledby="action-confirm-heading" aria-describedby="action-confirm-message" @cancel.prevent="finishConfirmation()" @close="!confirmationDialog.open && finishConfirmation()">
@@ -48,7 +48,7 @@
         <p :class="['unconfirmed','interrupted','failed','conflicts'].includes(item.status) ? 'history-warning' : 'hint'">{{ historyStatus(item) }}</p>
         <p v-if="item.message" class="history-message">{{ item.operation==='push' ? '结果 HEAD 提交说明：' : '提交说明：' }}{{ item.message.split('\n')[0] }}</p>
         <p class="history-meta">{{ item.path }}<br><span v-if="item.sha">结果 HEAD {{ item.sha.slice(0,12) }}</span><span v-else>操作前 HEAD {{ item.before_sha.slice(0,12) }}</span><span v-if="item.source_sha"> · 来源 {{ item.source_sha.slice(0,12) }}</span></p>
-        <details v-if="item.message?.includes('\n') || item.message_warning || item.detail || item.resolution_status || item.thread_url" class="history-detail"><summary>查看完整说明与处理详情</summary><p v-if="item.message?.includes('\n')" class="history-message">{{ item.message }}</p><p v-if="item.message_warning" class="history-warning">{{ item.message_warning }}</p><p v-if="item.detail" class="hint">{{ item.detail }}</p><p v-if="item.resolution_status" class="hint">{{ resolutionLabel(item) }}</p><p v-if="item.resolution_detail" class="hint">{{ item.resolution_detail }}</p><a v-if="item.thread_url && item.resolution_status!=='running'" :href="item.thread_url">打开本次 Codex 冲突会话 ↗</a></details>
+        <details v-if="item.message?.includes('\n') || item.message_warning || item.detail || item.resolution_status || item.thread_url" class="history-detail"><summary>查看完整说明与处理详情</summary><p v-if="item.message?.includes('\n')" class="history-message">{{ item.message }}</p><p v-if="item.message_warning" class="history-warning">{{ item.message_warning }}</p><p v-if="item.detail" class="hint">{{ item.detail }}</p><p v-if="item.resolution_status" class="hint">{{ resolutionLabel(item) }}</p><p v-if="item.resolution_detail" class="hint">{{ item.resolution_detail }}</p><a v-if="item.thread_url && item.resolution_status!=='running'" :href="item.thread_url">打开本次 {{ jobAgentName(item, item.thread_url) }} 冲突会话 ↗</a></details>
       </li></ol>
     </div>
   </dialog>
@@ -185,7 +185,7 @@
     <div v-if="releaseIssue" class="notice danger" role="alert">{{ releaseIssue }}</div>
     <dl v-if="releaseTarget" class="release-details"><dt>保留分支</dt><dd>{{ releaseTarget.branch }}</dd><dt>工作区目录</dt><dd>{{ releaseTarget.path }}</dd><template v-if="releasePreview"><dt>保留提交</dt><dd>{{ releasePreview.head }}</dd></template></dl>
     <section v-if="releaseIssue && releaseTarget" class="release-help" aria-label="释放受阻后的操作">
-      <p class="hint">先检查并保留本地文件，再决定如何处理。可以复制信息到 Codex 继续对话，或复制目录手动查看；处理完成后重新检查。</p>
+      <p class="hint">先检查并保留本地文件，再决定如何处理。可以复制信息到 {{ agentName('conversation') }} 继续对话，或复制目录手动查看；处理完成后重新检查。</p>
       <div class="page-actions"><button class="primary" @click="copyReleaseInfo('context')" :disabled="serviceBusy || busy">复制排查信息</button><button @click="copyReleaseInfo('path')" :disabled="serviceBusy || busy">复制目录</button><button @click="previewRelease(releaseTarget, releaseForce)" :disabled="serviceBusy || busy || batchRunning || resolving">重新检查</button><button v-if="!releaseForce" class="danger-button" @click="previewRelease(releaseTarget, true)" :disabled="serviceBusy || busy || batchRunning || resolving">强行释放…</button></div>
       <p v-if="releaseFeedback" class="notice danger" role="alert">{{ releaseFeedback.message }}</p>
       <details><summary>查看可复制的排查信息</summary><label class="sr-only" for="release-help-text">排查信息</label><textarea id="release-help-text" :value="releaseHelpText" rows="8" readonly spellcheck="false"></textarea></details>
@@ -230,62 +230,79 @@
     </template>
   </dialog>
   <dialog ref="projectDialog" class="batch-dialog project-dialog" aria-labelledby="project-heading" @cancel.prevent="closeProjectDialog()">
-    <div class="preview-heading">
-      <div><h2 id="project-heading">项目设置</h2><p class="hint">当前项目设置按本地项目保存。</p></div>
-      <div class="project-row-actions">
-        <button type="button" @click="restartWorkbench" :disabled="!canRestartWorkbench" :title="projectSettingsDirty ? '请先保存或取消项目设置修改' : '重载当前项目的工作台后台并自动重新连接'">重启当前工作台</button>
-        <button autofocus @click="closeProjectDialog" :disabled="projectBusy">关闭 <kbd>Esc</kbd></button>
-      </div>
-    </div>
-    <p v-if="projectError" class="notice danger" role="alert">{{ projectError }}</p><p v-if="feishuWarning" class="notice warning" role="status">{{ feishuWarning }}</p><p v-if="projectConnectStatus" class="notice" role="status">{{ projectConnectStatus }}</p>
-    <section class="project-dialog-section">
-      <h3 id="appearance-heading">外观</h3>
-      <div class="appearance-options" role="group" aria-labelledby="appearance-heading">
-        <button v-for="(label, mode) in appearanceModes" :key="mode" type="button" :aria-pressed="appearance===mode" @click="setAppearance(mode)">{{ label }}</button>
-      </div>
-    </section>
-    <section class="project-dialog-section"><h3>本地项目</h3>
-      <label class="project-current-name">当前项目名称<input v-model="projectDisplayName" type="text" maxlength="120" :disabled="projectBusy"></label>
-      <form class="project-add-form" @submit.prevent="addProject">
-        <div class="project-field"><label for="project-path">项目目录</label><div class="project-input-action"><input id="project-path" v-model="projectPath" type="text" maxlength="4096" placeholder="前端或后端 Git 仓库的绝对路径" autocomplete="off"><button type="button" v-if="desktopDirectoryPicker" @click="chooseProjectDirectory" title="选择项目目录">选择目录</button></div></div>
-        <div class="project-field"><label for="project-name">显示名称</label><div class="project-input-action"><input id="project-name" v-model="projectName" type="text" maxlength="120" placeholder="默认使用目录名称"><button type="submit" class="primary" :disabled="projectBusy || !projectPath">添加项目</button></div></div>
-      </form>
-      <ul class="project-list"><li v-for="item in projects" :key="item.id"><span><strong>{{ item.name || item.path }}</strong><small class="hint wrap">{{ item.path }}</small></span><span class="project-row-actions"><span v-if="item.id===defaultProjectId" class="badge">默认</span><button v-else @click="setDefaultProject(item.id)" :disabled="projectBusy || reloadLocked">设为默认</button><button v-if="item.id!==currentProjectId" @click="connectProject(item)" :disabled="projectBusy || reloadLocked || projectSettingsDirty">切换</button><button v-if="item.id!==currentProjectId" class="danger-button" @click="removeProject(item)" :disabled="projectBusy || reloadLocked">移出</button><span v-else class="hint">当前项目</span></span></li></ul>
-    </section>
-    <template v-if="projectForm">
-      <section class="project-dialog-section">
-        <h3>{{ isBackendService ? '共用本地后端' : '前端开发服务' }}</h3>
-        <p v-if="serviceOptions.supported===false" class="hint">当前项目尚不支持一键管理开发服务；Git 功能仍可使用。</p>
-        <div v-else class="project-form-grid">
-          <fieldset class="project-options"><legend>启动脚本</legend><div class="project-options-list"><label v-for="item in serviceOptions.scripts || []" :key="item.name"><input type="radio" name="project-script" :value="item.name" v-model="projectForm.service.script"><span>{{ item.name }}</span></label></div></fieldset>
-          <label>{{ isBackendService ? 'Spring Profile' : '模式' }}<input v-model="projectForm.service.mode" type="text" maxlength="32" placeholder="test"></label>
-          <fieldset v-if="!isBackendService" class="project-options"><legend>端口策略</legend><div class="project-options-list"><label><input type="radio" name="project-port" value="auto" v-model="projectForm.service.port_strategy"><span>自动</span></label><label><input type="radio" name="project-port" value="fixed" v-model="projectForm.service.port_strategy"><span>固定</span></label></div></fieldset>
-          <label v-if="projectForm.service.port_strategy==='fixed'">固定端口<input v-model.number="projectForm.service.port" type="number" min="1024" max="65535" step="1"></label>
-          <template v-if="isBackendService">
-            <label>Java Home（选填）<input v-model="projectForm.service.java_home" type="text" maxlength="4096" placeholder="兼容的 JDK 目录；bimgntserv 使用 Java 8"></label>
-            <label>本地覆盖配置（选填）<input v-model="projectForm.service.config_file" type="text" maxlength="4096" placeholder="properties / yml / yaml 文件的绝对路径"></label>
-          </template>
-          <label v-else-if="serviceOptions.backend_override">默认联调后端<input v-model="projectForm.service.test_backend" type="url" maxlength="2048" placeholder="http://127.0.0.1:8185"></label>
+    <div class="project-dialog-content">
+      <div class="preview-heading">
+        <div><h2 id="project-heading">项目设置</h2><p class="hint">当前项目设置按本地项目保存。</p></div>
+        <div class="project-row-actions">
+          <button type="button" @click="restartWorkbench" :disabled="!canRestartWorkbench" :title="projectSettingsDirty ? '请先保存或取消项目设置修改' : '重载当前项目的工作台后台并自动重新连接'">重启当前工作台</button>
+          <button autofocus @click="closeProjectDialog" :disabled="projectBusy">关闭 <kbd>Esc</kbd></button>
         </div>
-        <p v-if="isBackendService" class="hint">只运行一份共用后端，固定端口；切换前端项目不会停止它。启动前核对测试依赖、消息消费及定时任务，配置文件保留在本机。</p>
-        <p class="hint">保存设置不会启动、停止或重启服务。</p>
+      </div>
+      <p v-if="projectError" class="notice danger" role="alert">{{ projectError }}</p><p v-if="feishuWarning" class="notice warning" role="status">{{ feishuWarning }}</p><p v-if="projectConnectStatus" class="notice" role="status">{{ projectConnectStatus }}</p>
+      <section class="project-dialog-section">
+        <h3 id="appearance-heading">外观</h3>
+        <div class="appearance-options" role="group" aria-labelledby="appearance-heading">
+          <button v-for="(label, mode) in appearanceModes" :key="mode" type="button" :aria-pressed="appearance===mode" @click="setAppearance(mode)">{{ label }}</button>
+        </div>
       </section>
-      <section class="project-dialog-section"><h3>飞书项目</h3><label class="project-enabled"><input v-model="projectForm.feishu.enabled" type="checkbox" @change="projectForm.feishu.enabled && loadProjectMetadata()">启用飞书排期</label>
-        <template v-if="projectForm.feishu.enabled"><div class="project-form-grid project-feishu-grid">
-          <fieldset class="project-options"><legend>项目空间</legend><div class="project-options-list"><label v-for="item in projectMetadata.spaces || []" :key="item.project_key"><input type="radio" name="project-space" :value="item.project_key" v-model="projectForm.feishu.space_id" @change="projectForm.feishu.work_item_type=''; projectForm.feishu.node_name=''; loadProjectMetadata()"><span>{{ item.name }}</span></label></div></fieldset>
-          <p class="hint project-space-link">项目链接：{{ projectMetadata.selected_space?.project_url || projectForm.feishu.project_url || '选择空间后显示' }}</p>
-          <fieldset class="project-options"><legend>需求类型</legend><div class="project-options-list"><label v-for="item in (projectMetadata.types || []).filter(type=>type.is_disable!==1)" :key="item.type_key"><input type="radio" name="project-type" :value="item.type_key" v-model="projectForm.feishu.work_item_type" @change="projectForm.feishu.node_name=''; loadProjectMetadata()"><span>{{ item.name }}</span></label></div></fieldset>
-          <div class="project-field"><label for="project-node-sample">节点样例需求编号</label><div class="project-input-action"><input id="project-node-sample" v-model="projectForm.feishu.sample_work_item_id" inputmode="numeric" maxlength="20" placeholder="读取节点列表所需"><button type="button" @click="loadProjectMetadata">读取节点</button></div></div>
-          <fieldset class="project-options"><legend>本人节点</legend><div class="project-options-list"><label v-for="item in projectMetadata.nodes || []" :key="item.node_key"><input type="radio" name="project-node" :value="item.name" v-model="projectForm.feishu.node_name"><span>{{ item.name }}</span></label></div></fieldset>
-          <fieldset class="project-options"><legend>关联版本字段</legend><div class="project-options-list"><label v-for="item in (projectMetadata.fields || []).filter(field=>field.related_work_item_info?.length)" :key="item.field_key"><input type="radio" name="project-version-field" :value="item.field_key" v-model="projectForm.feishu.version_field" @change="loadProjectMetadata()"><span>{{ item.field_name }}</span></label></div></fieldset>
-          <fieldset class="project-options"><legend>上线日期字段</legend><div class="project-options-list"><label v-for="item in projectMetadata.version_fields || []" :key="item.field_key"><input type="radio" name="project-date-field" :value="item.field_key" v-model="projectForm.feishu.release_date_field"><span>{{ item.field_name }}</span></label></div></fieldset>
-          <fieldset class="project-options"><legend>负责人字段</legend><div class="project-options-list"><label v-for="item in projectMetadata.node_fields || []" :key="item.field_key"><input type="radio" name="project-owner-field" :value="item.field_key" v-model="projectForm.feishu.owner_field"><span>{{ item.field_name }}</span></label></div></fieldset>
-        </div><p v-if="projectMetadataBusy" class="loading" role="status">正在读取飞书项目配置…</p><p v-if="projectMetadataWarning" class="notice warning" role="alert">{{ projectMetadataWarning }}</p></template>
-        <div class="project-save-actions"><button class="primary" @click="saveProjectSettings" :disabled="projectBusy || !projectConfigDirty">保存项目设置</button></div><p class="hint">保存前会由飞书连接验证空间和字段。禁用飞书后，代码管理仍可使用。</p></section>
-    </template>
-    <section class="project-dialog-section"><h3>项目规则</h3><p class="hint">提交：{{ projectRules.commit==='bibase' ? 'bibase M-ID 与提交格式规则' : '项目自身提交规则' }} · 开发流程：{{ projectRules.development || '按当前项目支持情况' }}</p><p v-if="projectRules.sources?.length" class="hint wrap">已发现：{{ projectRules.sources.join('、') }}</p></section>
-    <div class="page-actions">
+      <section class="project-dialog-section"><h3>本地项目</h3>
+        <label class="project-current-name">当前项目名称<input v-model="projectDisplayName" type="text" maxlength="120" :disabled="projectBusy"></label>
+        <form class="project-add-form" @submit.prevent="addProject">
+          <div class="project-field"><label for="project-path">项目目录</label><div class="project-input-action"><input id="project-path" v-model="projectPath" type="text" maxlength="4096" placeholder="前端或后端 Git 仓库的绝对路径" autocomplete="off"><button type="button" v-if="desktopDirectoryPicker" @click="chooseProjectDirectory" title="选择项目目录">选择目录</button></div></div>
+          <div class="project-field"><label for="project-name">显示名称</label><div class="project-input-action"><input id="project-name" v-model="projectName" type="text" maxlength="120" placeholder="默认使用目录名称"><button type="submit" class="primary" :disabled="projectBusy || !projectPath">添加项目</button></div></div>
+        </form>
+        <ul class="project-list"><li v-for="item in projects" :key="item.id"><span><strong>{{ item.name || item.path }}</strong><small class="hint wrap">{{ item.path }}</small></span><span class="project-row-actions"><span v-if="item.id===defaultProjectId" class="badge">默认</span><button v-else @click="setDefaultProject(item.id)" :disabled="projectBusy || reloadLocked">设为默认</button><button v-if="item.id!==currentProjectId" @click="connectProject(item)" :disabled="projectBusy || reloadLocked || projectSettingsDirty">切换</button><button v-if="item.id!==currentProjectId" class="danger-button" @click="removeProject(item)" :disabled="projectBusy || reloadLocked">移出</button><span v-else class="hint">当前项目</span></span></li></ul>
+      </section>
+      <template v-if="projectForm">
+        <section v-if="agentSettingsReady" class="project-dialog-section">
+          <h3>触发工具</h3>
+          <div class="project-form-grid">
+            <fieldset v-for="(label, scene) in agentScenes" :key="scene" class="project-options">
+              <legend>{{ label }}</legend>
+              <div class="project-options-list">
+                <label v-for="(name, tool) in agentToolNames" :key="tool">
+                  <input type="radio" :name="'project-agent-'+scene" :value="tool" v-model="projectForm.agent_tools[scene]">
+                  <span>{{ name }}</span>
+                </label>
+              </div>
+            </fieldset>
+          </div>
+        </section>
+        <section class="project-dialog-section">
+          <h3>{{ isBackendService ? '共用本地后端' : '前端开发服务' }}</h3>
+          <p v-if="serviceOptions.supported===false" class="hint">当前项目尚不支持一键管理开发服务；Git 功能仍可使用。</p>
+          <div v-else class="project-form-grid">
+            <fieldset class="project-options"><legend>启动脚本</legend><div class="project-options-list"><label v-for="item in serviceOptions.scripts || []" :key="item.name"><input type="radio" name="project-script" :value="item.name" v-model="projectForm.service.script"><span>{{ item.name }}</span></label></div></fieldset>
+            <label>{{ isBackendService ? 'Spring Profile' : '模式' }}<input v-model="projectForm.service.mode" type="text" maxlength="32" placeholder="test"></label>
+            <fieldset v-if="!isBackendService" class="project-options"><legend>端口策略</legend><div class="project-options-list"><label><input type="radio" name="project-port" value="auto" v-model="projectForm.service.port_strategy"><span>自动</span></label><label><input type="radio" name="project-port" value="fixed" v-model="projectForm.service.port_strategy"><span>固定</span></label></div></fieldset>
+            <label v-if="projectForm.service.port_strategy==='fixed'">固定端口<input v-model.number="projectForm.service.port" type="number" min="1024" max="65535" step="1"></label>
+            <template v-if="isBackendService">
+              <label>Java Home（选填）<input v-model="projectForm.service.java_home" type="text" maxlength="4096" placeholder="兼容的 JDK 目录；bimgntserv 使用 Java 8"></label>
+              <label>本地覆盖配置（选填）<input v-model="projectForm.service.config_file" type="text" maxlength="4096" placeholder="properties / yml / yaml 文件的绝对路径"></label>
+            </template>
+            <label v-else-if="serviceOptions.backend_override">默认联调后端<input v-model="projectForm.service.test_backend" type="url" maxlength="2048" placeholder="http://127.0.0.1:8185"></label>
+          </div>
+          <p v-if="isBackendService" class="hint">只运行一份共用后端，固定端口；切换前端项目不会停止它。启动前核对测试依赖、消息消费及定时任务，配置文件保留在本机。</p>
+          <p class="hint">保存设置不会启动、停止或重启服务。</p>
+        </section>
+        <section class="project-dialog-section"><h3>飞书项目</h3><label class="project-enabled"><input v-model="projectForm.feishu.enabled" type="checkbox" @change="projectForm.feishu.enabled && loadProjectMetadata()">启用飞书排期</label>
+          <template v-if="projectForm.feishu.enabled"><div class="project-form-grid project-feishu-grid">
+            <fieldset class="project-options"><legend>项目空间</legend><div class="project-options-list"><label v-for="item in projectMetadata.spaces || []" :key="item.project_key"><input type="radio" name="project-space" :value="item.project_key" v-model="projectForm.feishu.space_id" @change="projectForm.feishu.work_item_type=''; projectForm.feishu.node_name=''; loadProjectMetadata()"><span>{{ item.name }}</span></label></div></fieldset>
+            <p class="hint project-space-link">项目链接：{{ projectMetadata.selected_space?.project_url || projectForm.feishu.project_url || '选择空间后显示' }}</p>
+            <fieldset class="project-options"><legend>需求类型</legend><div class="project-options-list"><label v-for="item in (projectMetadata.types || []).filter(type=>type.is_disable!==1)" :key="item.type_key"><input type="radio" name="project-type" :value="item.type_key" v-model="projectForm.feishu.work_item_type" @change="projectForm.feishu.node_name=''; loadProjectMetadata()"><span>{{ item.name }}</span></label></div></fieldset>
+            <div class="project-field"><label for="project-node-sample">节点样例需求编号</label><div class="project-input-action"><input id="project-node-sample" v-model="projectForm.feishu.sample_work_item_id" inputmode="numeric" maxlength="20" placeholder="读取节点列表所需"><button type="button" @click="loadProjectMetadata">读取节点</button></div></div>
+            <fieldset class="project-options"><legend>本人节点</legend><div class="project-options-list"><label v-for="item in projectMetadata.nodes || []" :key="item.node_key"><input type="radio" name="project-node" :value="item.name" v-model="projectForm.feishu.node_name"><span>{{ item.name }}</span></label></div></fieldset>
+            <fieldset class="project-options"><legend>关联版本字段</legend><div class="project-options-list"><label v-for="item in (projectMetadata.fields || []).filter(field=>field.related_work_item_info?.length)" :key="item.field_key"><input type="radio" name="project-version-field" :value="item.field_key" v-model="projectForm.feishu.version_field" @change="loadProjectMetadata()"><span>{{ item.field_name }}</span></label></div></fieldset>
+            <fieldset class="project-options"><legend>上线日期字段</legend><div class="project-options-list"><label v-for="item in projectMetadata.version_fields || []" :key="item.field_key"><input type="radio" name="project-date-field" :value="item.field_key" v-model="projectForm.feishu.release_date_field"><span>{{ item.field_name }}</span></label></div></fieldset>
+            <fieldset class="project-options"><legend>负责人字段</legend><div class="project-options-list"><label v-for="item in projectMetadata.node_fields || []" :key="item.field_key"><input type="radio" name="project-owner-field" :value="item.field_key" v-model="projectForm.feishu.owner_field"><span>{{ item.field_name }}</span></label></div></fieldset>
+          </div><p v-if="projectMetadataBusy" class="loading" role="status">正在读取飞书项目配置…</p><p v-if="projectMetadataWarning" class="notice warning" role="alert">{{ projectMetadataWarning }}</p></template>
+          <p class="hint">修改飞书配置时，保存前会验证空间和字段。禁用飞书后，代码管理仍可使用。</p></section>
+      </template>
+      <section class="project-dialog-section"><h3>项目规则</h3><p class="hint">提交：{{ projectRules.commit==='bibase' ? 'bibase M-ID 与提交格式规则' : '项目自身提交规则' }} · 开发流程：{{ projectRules.development || '按当前项目支持情况' }}</p><p v-if="projectRules.sources?.length" class="hint wrap">已发现：{{ projectRules.sources.join('、') }}</p></section>
+    </div>
+    <div class="page-actions project-dialog-footer">
       <button @click="closeProjectDialog()" :disabled="projectBusy">取消</button>
+      <button v-if="projectForm" class="primary" @click="saveProjectSettings" :disabled="projectBusy || !projectConfigDirty">保存项目设置</button>
       <button v-if="pendingProject && projectConnectStatus?.includes('未运行')" class="primary" @click="connectProject(pendingProject,true)" :disabled="projectBusy || reloadLocked">启动工作台</button>
     </div>
   </dialog>
@@ -296,7 +313,7 @@
           <nav class="module-nav" aria-label="工具模块"><button type="button" title="代码合并" aria-label="分支管理 · 代码合并" :aria-pressed="view==='merge'" aria-controls="merge-workspace" @click="switchView('merge')" :disabled="serviceBusy || busy"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="7" cy="5" r="2"/><circle cx="17" cy="6" r="2"/><circle cx="7" cy="19" r="2"/><path d="M7 7v10m10-9v2a4 4 0 0 1-4 4H7"/></svg><span>分支管理</span></button><button v-if="feishuEnabled" type="button" title="我的排期" aria-label="我的排期" :aria-pressed="view==='schedule'" aria-controls="schedule-workspace" @click="switchView('schedule')" :disabled="serviceBusy || busy"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="5" width="16" height="16" rx="3"/><path d="M8 3v4m8-4v4M4 11h16m-11 4h2m2 0h2"/></svg><span>我的排期</span></button></nav>
       <div ref="windowDragGap" class="workspace-drag-gap" aria-hidden="true"></div>
       <div v-show="view==='merge'" class="page-actions toolbar-actions" role="group" aria-label="代码合并操作">
-        <batch-dialog ref="batchDialog" :show-message="showMessage" :api="api" :confirm-action="confirmAction" :overview="overview" :selected-path="path" :prepare-merge="prepareMerge" :review-update="reviewUpdate" :disabled="serviceBusy || busy || resolving" @locked="batchRunning=$event" @changed="batchFinished"></batch-dialog>
+        <batch-dialog ref="batchDialog" :show-message="showMessage" :api="api" :confirm-action="confirmAction" :overview="overview" :selected-path="path" :prepare-merge="prepareMerge" :review-update="reviewUpdate" :agent-name="agentName('conflict')" :disabled="serviceBusy || busy || resolving" @locked="batchRunning=$event" @changed="batchFinished"></batch-dialog>
         <button id="workspace-batch-menu-trigger" type="button" popovertarget="workspace-batch-menu" class="primary">批量合并<span v-if="batchDialog?.running" class="toolbar-running" role="status">执行中</span><svg class="dropdown-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
         <div id="workspace-batch-menu" popover="auto" class="source-menu workspace-action-popover" role="group" aria-label="批量合并" @beforetoggle="positionToolbarMenu" @click.capture="$event.target.closest('button:not(:disabled)') && $event.currentTarget.hidePopover()">
           <template v-if="!batchDialog?.running">
@@ -314,17 +331,9 @@
         </div>
         <button type="button" @click="fetchRemote" :disabled="navigationLocked" title="从 origin 获取最新远端引用并刷新列表">刷新远端</button>
       </div>
-      <div v-if="desktopWindowActions" class="page-actions" role="group" aria-label="Windows 窗口操作">
-        <button id="workspace-desktop-menu-trigger" type="button" popovertarget="workspace-desktop-menu">窗口</button>
-        <div id="workspace-desktop-menu" popover="auto" class="source-menu workspace-action-popover" role="group" aria-label="窗口" @beforetoggle="positionToolbarMenu" @click.capture="$event.target.closest('button:not(:disabled)') && $event.currentTarget.hidePopover()">
-          <button type="button" @click="desktopWindowAction('home')" :disabled="projectSwitchLocked">选择项目 / 重新连接</button>
-          <button type="button" @click="desktopWindowAction('help')">使用帮助</button>
-          <button type="button" @click="desktopWindowAction('shutdown')" :disabled="projectSwitchLocked">关闭空闲工作台后台…</button>
-        </div>
-      </div>
     </header>
         <div class="module-pages">
-      <keep-alive :max="1"><schedule-panel :key="overview.root+':'+projectSettings.feishu?.space_id" ref="schedulePanel" :workspace-key="overview.root" :space-id="projectSettings.feishu?.space_id || ''" :legacy-space-id="projectSettings.feishu?.legacy_space_id || ''" :node-name="projectSettings.feishu?.node_name || '前端开发'" @dirty="scheduleDirty=$event" id="schedule-workspace" tabindex="0" v-if="view==='schedule' && feishuEnabled" :api="api" :confirm-action="confirmAction" :locked="serviceBusy || busy || batchRunning || resolving" :focus-task="scheduleFocus" :merge-release="mergeRelease" :show-message="showMessage" @loaded="scheduleTasks=$event" @locked="scheduleLocked=$event" @open-branch="openTaskBranch"></schedule-panel></keep-alive>
+      <keep-alive :max="1"><schedule-panel :key="overview.root+':'+projectSettings.feishu?.space_id" ref="schedulePanel" :workspace-key="overview.root" :space-id="projectSettings.feishu?.space_id || ''" :legacy-space-id="projectSettings.feishu?.legacy_space_id || ''" :node-name="projectSettings.feishu?.node_name || '前端开发'" :agent-name="agentName('development')" @dirty="scheduleDirty=$event" id="schedule-workspace" tabindex="0" v-if="view==='schedule' && feishuEnabled" :api="api" :confirm-action="confirmAction" :locked="serviceBusy || busy || batchRunning || resolving" :focus-task="scheduleFocus" :merge-release="mergeRelease" :show-message="showMessage" @loaded="scheduleTasks=$event" @locked="scheduleLocked=$event" @open-branch="openTaskBranch"></schedule-panel></keep-alive>
     <main id="merge-workspace" v-show="view==='merge'">
       <div v-show="mergePane==='overview'" class="branch-workspace-title workspace-title-line">
         <h1>分支总览</h1><span class="branch-count" role="status">{{ filteredTrees.length }} 个分支</span>
@@ -355,10 +364,10 @@
                   <td class="branch-workspace-cell" data-label="工作区" role="cell"><span class="branch-workspace-state" :class="'tone-'+branchWorkspace(w).tone">{{ branchWorkspace(w).label }}</span></td>
                   <td class="branch-service-cell" data-label="服务 / 端口" role="cell"><template v-if="w.path && !w.missing"><span class="service-status" :data-status="serviceFor(w).status">{{ serviceLabel(serviceFor(w)) }}</span><div v-if="serviceFor(w).ports.length" class="branch-table-ports"><template v-for="port in serviceFor(w).ports" :key="port"><button v-if="serviceAddressKnown(serviceFor(w))" class="service-copy-address" @click="copyServiceAddress(port,serviceFor(w))" :title="'复制服务地址：'+servicePortUrl(port)" :aria-label="'复制 '+w.branch+' 服务地址，端口 '+port">:{{ port }} · 复制</button><span v-else class="service-port-number">:{{ port }}</span><button v-for="(url,index) in serviceLanUrls(port,serviceFor(w))" :key="url" type="button" class="service-copy-address" @click="copyServiceAddress(port,serviceFor(w),url)" :title="'复制局域网地址：'+url" :aria-label="'复制 '+w.branch+' 局域网地址：'+url">局域网{{ serviceLanUrls(port,serviceFor(w)).length > 1 ? index+1 : '' }}</button></template></div></template><span v-else class="branch-cell-muted">{{ w.missing ? '目录缺失' : '尚无工作区' }}</span></td>
                   <td class="branch-environment-cell" data-label="环境" role="cell"><span class="branch-cell-muted">{{ w.path && !w.missing && ['running','starting','stopping'].includes(serviceFor(w).status) ? serviceBackendLabel(serviceFor(w)) : '—' }}</span></td>
-                  <td class="branch-actions-cell" data-label="操作" role="cell"><div class="branch-row-actions"><button v-if="w.branch" @click="updateBranch(w)" :disabled="!canUpdateBranch(w)" :title="!w.path || w.missing ? '请先准备可用工作区' : w.branch === 'master' ? '从 origin 同名分支快进更新；请先完成或取消其他操作预览' : '从 origin 同名分支更新，分叉时交由 Codex 检查合并及处理冲突；请先完成或取消其他操作预览'">更新</button><template v-if="w.path && !w.missing"><button v-if="w.branch" @click="openBranchConversation(w)" :disabled="!canOpenBranchConversation(w)" :aria-label="'在 Codex 中为 '+w.branch+' 新建对话'" :title="resolving && w.path===state.path ? '当前工作区正在处理冲突' : '打开 Codex 新对话并预填调整提示'">对话</button><button v-if="['stopped','failed'].includes(serviceFor(w).status)" @click="openService(w,true)" :disabled="!canStartService(w)" :aria-label="'为 '+w.branch+' 启动服务，默认测试环境'" title="使用项目配置的测试环境启动">启动</button><button v-else-if="['running','starting'].includes(serviceFor(w).status)" class="service-stop-button" @click="stopService(w)" :disabled="!canStopService(w)" :aria-label="'停止 '+w.branch+' 的前端服务'">停止</button><button v-else-if="serviceFor(w).status==='stopping'" disabled>停止中</button><button v-else @click="refreshServices" :disabled="servicesLoading || serviceSubmitting">{{ servicesLoading ? '检查中…' : '检查状态' }}</button></template><button :id="branchDetailsId(w)+'-review'" class="branch-enter-review" @click="enterReview(w)" :disabled="navigationLocked || w.missing || !w.branch" :title="!w.branch ? '分离 HEAD，无法作为合并目标' : w.path ? '打开此分支的合并审查' : '确认创建工作区后进入合并审查'">进入合并</button></div></td>
+                  <td class="branch-actions-cell" data-label="操作" role="cell"><div class="branch-row-actions"><button v-if="w.branch" @click="updateBranch(w)" :disabled="!canUpdateBranch(w)" :title="!w.path || w.missing ? '请先准备可用工作区' : w.branch === 'master' ? '从 origin 同名分支快进更新；请先完成或取消其他操作预览' : '从 origin 同名分支更新，分叉时交由 '+agentName('conflict')+' 检查合并及处理冲突；请先完成或取消其他操作预览'">更新</button><template v-if="w.path && !w.missing"><button v-if="w.branch" @click="openBranchConversation(w)" :disabled="!canOpenBranchConversation(w)" :aria-label="'在 '+agentName('conversation')+' 中为 '+w.branch+' 新建对话'" :title="resolving && w.path===state.path ? '当前工作区正在处理冲突' : '使用 '+agentName('conversation')+' 创建新对话'">对话</button><button v-if="['stopped','failed'].includes(serviceFor(w).status)" @click="openService(w,true)" :disabled="!canStartService(w)" :aria-label="'为 '+w.branch+' 启动服务，默认测试环境'" title="使用项目配置的测试环境启动">启动</button><button v-else-if="['running','starting'].includes(serviceFor(w).status)" class="service-stop-button" @click="stopService(w)" :disabled="!canStopService(w)" :aria-label="'停止 '+w.branch+' 的前端服务'">停止</button><button v-else-if="serviceFor(w).status==='stopping'" disabled>停止中</button><button v-else @click="refreshServices" :disabled="servicesLoading || serviceSubmitting">{{ servicesLoading ? '检查中…' : '检查状态' }}</button></template><button :id="branchDetailsId(w)+'-review'" class="branch-enter-review" @click="enterReview(w)" :disabled="navigationLocked || w.missing || !w.branch" :title="!w.branch ? '分离 HEAD，无法作为合并目标' : w.path ? '打开此分支的合并审查' : '确认创建工作区后进入合并审查'">进入合并</button></div></td>
                 </tr>
                 <tr v-show="expandedBranch===treeKey(w)" class="branch-details-row" role="row"><td colspan="6" role="cell"><section :id="branchDetailsId(w)" class="branch-inline-details" role="region" :aria-label="(w.name || w.branch || '分离 HEAD')+' 详情与操作'" @keydown.esc.stop="closeBranchDetails()">
-                  <dl><template v-if="branchTestFor(w)"><dt>测试</dt><dd><span role="status">{{ branchTestFor(w).summary }}</span><span v-if="branchTestFor(w).warning" class="hint">{{ branchTestFor(w).warning }}</span><a v-if="branchTestFor(w).status!=='running' && validSession(branchTestFor(w).url)" :href="branchTestFor(w).url">打开测试任务</a><code v-if="branchTestFor(w).status==='failed'">{{ branchTestFor(w).log_path }}</code></dd></template><dt>完整分支</dt><dd><span>{{ w.name || w.branch || '分离 HEAD' }}</span><template v-if="w.branch || w.ref?.startsWith('refs/heads/')"><button :id="branchDetailsId(w)+'-actions-menu-trigger'" type="button" :popovertarget="branchDetailsId(w)+'-actions-menu'" class="branch-details-menu-trigger" :aria-label="(w.name || w.branch)+' 更多操作'">更多操作<svg class="dropdown-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div :id="branchDetailsId(w)+'-actions-menu'" popover="auto" class="source-menu workspace-action-popover" role="group" :aria-label="(w.name || w.branch)+' 分支操作'" @beforetoggle="positionToolbarMenu" @keydown.esc.stop @click.capture="$event.target.closest('button:not(:disabled)') && $event.currentTarget.hidePopover()"><button v-if="w.branch" type="button" @click="pinBranch(w)" :disabled="preferencesSaving || !preferencesLoaded">{{ isPinned(w) ? '从常用移除' : '设为常用目标' }}</button><button v-if="w.path && w.path!==overview.root && w.branch && !w.missing" type="button" class="release-button" :aria-label="'释放 '+w.branch+' 的 worktree'" :disabled="serviceBusy || busy || batchRunning || resolving" @click="previewRelease(w)">释放 worktree</button><button v-if="w.ref && w.ref.startsWith('refs/heads/')" type="button" class="delete-branch-button toolbar-danger" :aria-label="'删除本地分支：'+w.branch" :disabled="serviceBusy || busy || batchRunning || resolving" @click="previewBranchDelete(w)">删除本地分支</button></div></template></dd><dt>工作区目录</dt><dd><span>{{ w.path || '尚未创建；进入合并时会先确认创建工作区。' }}</span><button v-if="w.path" @click="copyPath(w.path)" class="branch-detail-copy">复制目录</button></dd><template v-if="w.path && !w.missing"><dt>后端环境</dt><dd><span>{{ serviceBackendLabel(serviceFor(w)) }}<template v-if="serviceFor(w).backend"> · {{ serviceFor(w).backend }}</template></span><button @click="openService(w)" :disabled="serviceSubmitting || busy || batchRunning || resolving || scheduleLocked">设置联调地址</button></dd><template v-if="serviceFor(w).pids?.length"><dt>进程 PID</dt><dd>{{ serviceFor(w).pids.join('、') }}</dd></template><template v-if="serviceFor(w).log_path"><dt>服务日志</dt><dd><code>{{ serviceFor(w).log_path }}</code></dd></template></template></dl>
+                  <dl><dt>完整分支</dt><dd><span>{{ w.name || w.branch || '分离 HEAD' }}</span><template v-if="w.branch || w.ref?.startsWith('refs/heads/')"><button :id="branchDetailsId(w)+'-actions-menu-trigger'" type="button" :popovertarget="branchDetailsId(w)+'-actions-menu'" class="branch-details-menu-trigger" :aria-label="(w.name || w.branch)+' 更多操作'">更多操作<svg class="dropdown-chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div :id="branchDetailsId(w)+'-actions-menu'" popover="auto" class="source-menu workspace-action-popover" role="group" :aria-label="(w.name || w.branch)+' 分支操作'" @beforetoggle="positionToolbarMenu" @keydown.esc.stop @click.capture="$event.target.closest('button:not(:disabled)') && $event.currentTarget.hidePopover()"><button v-if="w.branch" type="button" @click="pinBranch(w)" :disabled="preferencesSaving || !preferencesLoaded">{{ isPinned(w) ? '从常用移除' : '设为常用目标' }}</button><button v-if="w.path && w.path!==overview.root && w.branch && !w.missing" type="button" class="release-button" :aria-label="'释放 '+w.branch+' 的 worktree'" :disabled="serviceBusy || busy || batchRunning || resolving" @click="previewRelease(w)">释放 worktree</button><button v-if="w.ref && w.ref.startsWith('refs/heads/')" type="button" class="delete-branch-button toolbar-danger" :aria-label="'删除本地分支：'+w.branch" :disabled="serviceBusy || busy || batchRunning || resolving" @click="previewBranchDelete(w)">删除本地分支</button></div></template></dd><dt>工作区目录</dt><dd><span>{{ w.path || '尚未创建；进入合并时会先确认创建工作区。' }}</span><button v-if="w.path" @click="copyPath(w.path)" class="branch-detail-copy">复制目录</button></dd><template v-if="w.path && !w.missing"><dt>后端环境</dt><dd><span>{{ serviceBackendLabel(serviceFor(w)) }}<template v-if="serviceFor(w).backend"> · {{ serviceFor(w).backend }}</template></span><button @click="openService(w)" :disabled="serviceSubmitting || busy || batchRunning || resolving || scheduleLocked">设置联调地址</button></dd><template v-if="serviceFor(w).pids?.length"><dt>进程 PID</dt><dd>{{ serviceFor(w).pids.join('、') }}</dd></template><template v-if="serviceFor(w).log_path"><dt>服务日志</dt><dd><code>{{ serviceFor(w).log_path }}</code></dd></template></template></dl>
                   <p v-if="w.path && !w.missing && serviceFor(w).error" class="notice warning" role="status">{{ serviceFor(w).error }}</p>
                 </section></td></tr>
               </template>
@@ -397,7 +406,7 @@
                   <button type="button" class="branch-copy" :aria-label="'复制分支名称：'+(tree.name || tree.branch)" title="复制分支名称" @click="copyBranch(tree.name || tree.branch)">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2h3"/></svg>
                   </button>
-                  <button v-if="tree.path && !tree.missing" type="button" class="branch-conversation" :aria-label="'在 Codex 中为 '+tree.branch+' 新建对话'" title="打开 Codex 新对话并预填调整提示" :disabled="!canOpenBranchConversation(tree) || isReviewTarget(tree) && reviewPreviewOpen" @click="openBranchConversation(tree)">
+                  <button v-if="tree.path && !tree.missing" type="button" class="branch-conversation" :aria-label="'在 '+agentName('conversation')+' 中为 '+tree.branch+' 新建对话'" :title="'使用 '+agentName('conversation')+' 创建新对话'" :disabled="!canOpenBranchConversation(tree) || isReviewTarget(tree) && reviewPreviewOpen" @click="openBranchConversation(tree)">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 15a2 2 0 0 1-2 2H9l-5 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z"/><path d="M8 9h8m-8 4h5"/></svg>
                   </button>
                 </div>
@@ -474,7 +483,6 @@
             <template v-if="reviewService.backend"><dt>联调地址</dt><dd>{{ reviewService.backend }}</dd></template>
             <template v-if="reviewService.pids?.length"><dt>进程 PID</dt><dd>{{ reviewService.pids.join('、') }}</dd></template>
             <template v-if="reviewService.log_path"><dt>服务日志</dt><dd><code>{{ reviewService.log_path }}</code></dd></template>
-            <template v-if="branchTestFor(reviewedBranch)"><dt>最近测试</dt><dd>{{ branchTestFor(reviewedBranch).summary }} <a v-if="branchTestFor(reviewedBranch).status!=='running' && validSession(branchTestFor(reviewedBranch).url)" :href="branchTestFor(reviewedBranch).url">打开测试任务 ↗</a></dd></template>
           </dl>
           <pre v-if="reviewedStatus?.status" class="status-output">{{ reviewedStatus.status }}</pre>
           <p v-if="reviewedBranch.path && !reviewedBranch.missing && reviewService.error" class="hint">{{ reviewService.error }}</p>
@@ -578,18 +586,18 @@
         <section v-else-if="!commitPreview && !pushPreview && !resolutionPreview && !result && !resolution && !previousResolution" class="review-placeholder" aria-label="差异审查提示"><div><h2>差异审查</h2><p>完成合并后查看待提交的差异。</p></div></section>
         <section v-if="result || resolution || previousResolution" class="panel result" aria-live="polite">
           <h2>{{ resultTitle }}</h2><p class="muted">{{ resultDescription }}</p>
-          <p v-if="resolution?.url && resolution.status!=='running'"><a :href="resolution.url">{{ resolution.kind==='update' ? '在 Codex 中查看本次分叉更新 ↗' : resolution.kind==='repair' ? '在 Codex 中查看本次修复 ↗' : '在 Codex 中打开本次冲突任务 ↗' }}</a></p>
+          <p v-if="resolution?.url && resolution.status!=='running'"><a :href="resolution.url">在 {{ jobAgentName(resolution) }} 中查看{{ resolution.kind==='update' ? '本次分叉更新' : resolution.kind==='repair' ? '本次修复' : '本次冲突任务' }} ↗</a></p>
           <p v-if="resolution?.warning" class="notice warning">{{ resolution.warning }}</p>
           <p v-if="resolution?.logs" class="hint wrap">任务日志：{{ resolution.logs }}</p>
           <p v-if="resolution?.reused || result?.reused" class="hint">历史解法已填入 {{ resolution?.reused || result?.reused }} 个文件，检查结果见本次处理记录。</p>
-          <details v-if="previousResolution"><summary>上次 Codex 冲突处理记录</summary><p class="hint">{{ previousResolution.summary }}</p><a v-if="previousResolution.url" :href="previousResolution.url">查看上次冲突会话 ↗</a></details>
+          <details v-if="previousResolution"><summary>上次冲突处理记录</summary><p class="hint">{{ previousResolution.summary }}</p><a v-if="previousResolution.url" :href="previousResolution.url">查看上次冲突会话 ↗</a></details>
           <template v-if="state.conflicts.length"><p>当前冲突文件 {{ state.conflicts.length }} 个</p><ul class="conflicts"><li v-for="file in state.conflicts" :key="file">{{ file }}</li></ul></template>
           <p v-if="canCommit">冲突已暂存，请检查暂存区并提交本次合并。</p>
           <details v-if="result?.output" class="workspace-details" :open="result.kind==='failed'"><summary>查看 Git 合并日志</summary><pre class="diff" tabindex="0">{{ result.output }}</pre></details>
-          <p v-else-if="!canCommit" class="hint">{{ resolution?.kind==='repair' ? '当前工作区的 Codex 修复记录；请从批量结果检查差异并继续。' : '当前工作区的 Codex 冲突处理记录' }}</p>
+          <p v-else-if="!canCommit" class="hint">{{ resolution?.kind==='repair' ? '当前工作区的修复记录；请从批量结果检查差异并继续。' : '当前工作区的冲突处理记录' }}</p>
           <button @click="refreshStatus" :disabled="serviceBusy || busy || batchRunning">刷新当前工作区状态</button>
         </section>
-        <details class="safety-details"><summary>操作规则与保护边界</summary><p>有改动时阻止合并。冲突由 Codex 处理后仅暂存原始冲突文件。单次合并后检查并提交，批量模式经确认后逐项创建本地提交，推送均需单独确认。操作期间请暂停其他工具对同一工作区的写入。</p></details>
+        <details class="safety-details"><summary>操作规则与保护边界</summary><p>有改动时阻止合并。冲突由所选工具处理后仅暂存原始冲突文件。单次合并后检查并提交，批量模式经确认后逐项创建本地提交，推送均需单独确认。操作期间请暂停其他工具对同一工作区的写入。</p></details>
       </template>
       </div>
       </div>
